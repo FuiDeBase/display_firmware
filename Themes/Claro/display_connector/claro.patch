@@ -167,10 +167,10 @@ index a0775f8..960314f 100644
              self.bed_leveling_probed_count = 0
 diff --git a/src/controller/guide.py b/src/controller/guide.py
 new file mode 100644
-index 0000000..6a38dbd
+index 0000000..6ca72f2
 --- /dev/null
 +++ b/src/controller/guide.py
-@@ -0,0 +1,391 @@
+@@ -0,0 +1,410 @@
 +"""Guided steps on the Claro theme: fans, filament change, calibration and tests."""
 +
 +import asyncio
@@ -178,6 +178,7 @@ index 0000000..6a38dbd
 +
 +from src.config import TEMP_DEFAULTS
 +from src.mapping import (
++    PAGE_FANS,
 +    PAGE_FILAMENT_MATERIAL,
 +    PAGE_DIAGNOSTICS,
 +    PAGE_GUIDE,
@@ -191,6 +192,7 @@ index 0000000..6a38dbd
 +HEATER_OFF = "SET_HEATER_TEMPERATURE HEATER={} TARGET=0"
 +OFF_RETRIES = 300
 +AUX_FANS = ("fan3", "fan4", "fan5")
++FANS = ("fan", *AUX_FANS)  # rows of the fans page
 +HOST_SENSOR = "temperature_sensor RockchipHost"
 +BOARD_SENSOR = "temperature_sensor STM32MCU"
 +DIAGNOSTICS_SECONDS = 2
@@ -234,7 +236,7 @@ index 0000000..6a38dbd
 +    """Fans page, guided filament change and confirmation before moving."""
 +
 +    def _init_guide(self):
-+        self.aux_fan_states = {name: False for name in AUX_FANS}
++        self.fan_speeds = {name: 0.0 for name in FANS}
 +        self._guide_task = None
 +        self._guide_title = ("", "nozzle")
 +        self._diagnostics_task = None
@@ -246,8 +248,8 @@ index 0000000..6a38dbd
 +
 +    def handle_guide_action(self, action):
 +        if action.startswith("guide_fan_"):
-+            name = action[len("guide_fan_"):]
-+            self.send_gcode(f"SET_FAN_SPEED FAN={name} SPEED={0 if self.aux_fan_states[name] else 1}")
++            name, change = action[len("guide_fan_"):].split("_")
++            self._change_fan(name, change)
 +        elif action == "guide_diagnostics":
 +            if self._diagnostics_task and not self._diagnostics_task.done():
 +                self._diagnostics_task.cancel()
@@ -266,6 +268,23 @@ index 0000000..6a38dbd
 +                        self.execute_action("emergency_stop")
 +                else:
 +                    self._loop.create_task(self._go_back())
++
++    def _change_fan(self, name, change):
++        speed = self.fan_speeds[name]
++        if change == "toggle":
++            speed = 0.0 if speed else 1.0
++        else:
++            speed = min(max(round(speed + (0.1 if change == "up" else -0.1), 1), 0.0), 1.0)
++        self.fan_speeds[name] = speed  # so that quick taps add up
++        if name == "fan":
++            self.send_gcode(f"M106 S{round(speed * 255)}")
++        else:
++            self.send_gcode(f"SET_FAN_SPEED FAN={name} SPEED={speed}")
++        self._loop.create_task(self.show_fan_speeds())
++
++    async def show_fan_speeds(self):
++        if await self._get_current_page() == PAGE_FANS:
++            await self.display.show_fan_speeds([self.fan_speeds[name] for name in FANS])
 +
 +    def _guide_steps(self, action):
 +        if action in ("guide_change", "guide_load", "guide_unload"):
@@ -582,15 +601,36 @@ index 51f8825..3f3e455 100644
                              "heater_bed": ["temperature", "target"],
                              "extruder": ["temperature", "target"],
                              "heater_generic heater_bed_outer": ["temperature", "target"],
+diff --git a/src/controller/navigation.py b/src/controller/navigation.py
+index 7b61322..9b25694 100644
+--- a/src/controller/navigation.py
++++ b/src/controller/navigation.py
+@@ -12,6 +12,7 @@ from src.mapping import (
+     PAGE_LEVELING_SCREW_ADJUST,
+     PAGE_LEVELING_Z_OFFSET_ADJUST,
+     PAGE_SETTINGS_WIFI,
++    PAGE_FANS,
+     PAGE_CONFIRM_PRINT,
+     PAGE_PRINTING,
+     PAGE_PRINTING_KAMP,
+@@ -80,6 +81,8 @@ class NavigationMixin:
+             )
+         elif current_page == PAGE_LEVELING:
+             self.leveling_mode = None
++        elif current_page == PAGE_FANS:
++            await self.show_fan_speeds()
+         elif current_page == PAGE_SETTINGS_WIFI:
+             await self.show_wifi_settings()
+         elif current_page == PAGE_LEVELING_SCREW_ADJUST:
 diff --git a/src/controller/status.py b/src/controller/status.py
-index c1b1232..14426d5 100644
+index c1b1232..18390e9 100644
 --- a/src/controller/status.py
 +++ b/src/controller/status.py
 @@ -11,6 +11,7 @@ from src.mapping import (
      PAGE_OVERLAY_LOADING,
      format_time,
  )
-+from src.controller.guide import AUX_FANS
++from src.controller.guide import FANS
  from src.controller.common import (
      logger,
      PRINTING_PAGES,
@@ -603,14 +643,18 @@ index c1b1232..14426d5 100644
                      )
                  self.bed_leveling_probed_count = 0
                  self.bed_leveling_counts = self.full_bed_leveling_counts
-@@ -286,6 +287,11 @@ class StatusMixin:
+@@ -286,6 +287,15 @@ class StatusMixin:
              self.printing_target_speeds["fan"] = float(new_data["fan"]["speed"])
              needs_speed_ui_update = True
  
-+        for name in AUX_FANS:
-+            speed = new_data.get(f"fan_generic {name}", {}).get("speed")
++        fans_changed = False
++        for name in FANS:
++            speed = new_data.get(name if name == "fan" else f"fan_generic {name}", {}).get("speed")
 +            if speed is not None:
-+                self.aux_fan_states[name] = speed > 0
++                self.fan_speeds[name] = float(speed)
++                fans_changed = True
++        if fans_changed:
++            self._loop.create_task(self.show_fan_speeds())
 +
          # Update other heating values, sensors, etc.
          if f"filament_switch_sensor {self.filament_sensor_name}" in new_data:
@@ -833,7 +877,7 @@ index 1077cf7..68086d6 100644
              f'{self.mapper.map_page(PAGE_CONFIRM_PRINT)}.b[3].txt="{" ".join(info)}"'
          )
 diff --git a/src/elegoo_display/mapper.py b/src/elegoo_display/mapper.py
-index 5510160..db89f5e 100644
+index 5510160..bbdc478 100644
 --- a/src/elegoo_display/mapper.py
 +++ b/src/elegoo_display/mapper.py
 @@ -41,6 +41,11 @@ from src.mapping import (
@@ -873,49 +917,29 @@ index 5510160..db89f5e 100644
      }
  
      def __init__(self) -> None:
-@@ -255,12 +271,27 @@ class ElegooDisplayMapper(Mapper):
-                         formatter=format_percent,
-                     ),
+@@ -257,7 +273,7 @@ class ElegooDisplayMapper(Mapper):
                      MappingLeaf(
--                        [build_accessor(self.map_page(PAGE_SETTINGS), "fanstatue")],
-+                        [
-+                            build_accessor(self.map_page(PAGE_SETTINGS), "fanstatue"),
-+                            build_accessor(self.map_page(PAGE_FANS), "p0"),
-+                        ],
+                         [build_accessor(self.map_page(PAGE_SETTINGS), "fanstatue")],
                          field_type="pic",
 -                        formatter=lambda x: "77" if int(x) == 1 else "76",
 +                        formatter=format_switch,
                      ),
                  ]
              },
-+            **{
-+                f"fan_generic {fan}": {
-+                    "speed": [
-+                        MappingLeaf(
-+                            [build_accessor(self.map_page(PAGE_FANS), picture)],
-+                            field_type="pic",
-+                            formatter=format_switch,
-+                        )
-+                    ]
-+                }
-+                for fan, picture in (("fan3", "p1"), ("fan4", "p2"), ("fan5", "p3"))
-+            },
-             "display_status": {
-                 "progress": [
-                     MappingLeaf(
 diff --git a/src/elegoo_display/screens.py b/src/elegoo_display/screens.py
-index f4479db..b025d37 100644
+index f4479db..ab20da5 100644
 --- a/src/elegoo_display/screens.py
 +++ b/src/elegoo_display/screens.py
-@@ -7,6 +7,7 @@ from src.mapping import (
+@@ -7,6 +7,8 @@ from src.mapping import (
  )
  from src.colors import (
      TEXT_ERROR,
++    TEXT_HIGHLIGHT,
 +    TEXT_NORMAL,
      TEXT_SUCCESS,
  )
  
-@@ -15,85 +16,94 @@ from src.colors import (
+@@ -15,85 +17,94 @@ from src.colors import (
  ZPROBE_HIDDEN_COMPONENTS = (17, 18, *range(2, 8), *range(22, 57))
  
  
@@ -1033,7 +1057,7 @@ index f4479db..b025d37 100644
          max_size = 264  # display width - 4px padding
          x_probes = bed_leveling_counts[0]
          y_probes = bed_leveling_counts[1]
-@@ -107,10 +117,10 @@ class ElegooScreensMixin:
+@@ -107,10 +118,10 @@ class ElegooScreensMixin:
          self.bed_leveling_y_offset = 45 + (max_size - total_height) / 2
          for x in range(0, x_probes):
              for y in range(0, y_probes):
@@ -1046,7 +1070,7 @@ index f4479db..b025d37 100644
  
      async def draw_kamp_box_index(self, index, color, bed_leveling_counts):
          if bed_leveling_counts[0] == 0:
-@@ -179,18 +189,18 @@ class ElegooScreensMixin:
+@@ -179,18 +190,18 @@ class ElegooScreensMixin:
      async def show_bed_mesh_final(self):
          await self.write("vis nozzletemp,0")
          await self.write("vis bedtemp,0")
@@ -1071,7 +1095,7 @@ index f4479db..b025d37 100644
  
      async def show_shutdown_screens(self):
          await self.show_initial_shutdown_screen()
-@@ -198,9 +208,9 @@ class ElegooScreensMixin:
+@@ -198,9 +209,9 @@ class ElegooScreensMixin:
          self._write_without_response("delay=8000")
          self._write_without_response("cls BLACK")
          self._write_without_response(
@@ -1083,13 +1107,18 @@ index f4479db..b025d37 100644
  
      def _write_without_response(self, command):
          # nextion 3.x replaced write_command() with _write_command_raw(), which takes bytes.
-@@ -209,3 +219,26 @@ class ElegooScreensMixin:
+@@ -209,3 +220,31 @@ class ElegooScreensMixin:
              self.display._write_command_raw(command.encode("utf-8"))
          else:
              self.display.write_command(command)
 +
 +    async def show_material_question(self, question):
 +        await self.write(f'speedsetvalue.t4.txt="{_lines(question)}"')
++
++    async def show_fan_speeds(self, speeds):
++        for row, speed in enumerate(speeds):
++            color = TEXT_HIGHLIGHT if speed else TEXT_NORMAL
++            await self.write(f'xstr 74,{82 + 78 * row},72,28,3,{color},65535,0,1,1,"{speed * 100:.0f}%"')
 +
 +    async def show_guide_header(self, title, icon):
 +        await self.write(f'b[2].txt="{title}"')
@@ -1172,7 +1201,7 @@ index b8bec78..848c2c2 100644
  PAGE_PRINTING = "printing"
  PAGE_PRINTING_KAMP = "printing_kamp"
 diff --git a/src/response_actions.py b/src/response_actions.py
-index 013b0df..9ffe4aa 100644
+index 013b0df..44faa62 100644
 --- a/src/response_actions.py
 +++ b/src/response_actions.py
 @@ -8,8 +8,6 @@ from src.mapping import (
@@ -1219,7 +1248,7 @@ index 013b0df..9ffe4aa 100644
          3: "page " + PAGE_PREPARE_MOVE,
          4: "page " + PAGE_PREPARE_TEMP,
      },
-@@ -117,7 +119,30 @@ response_actions = {
+@@ -117,7 +119,29 @@ response_actions = {
          7: "page " + PAGE_SETTINGS_TEMPERATURE,
          8: "page " + PAGE_SETTINGS_ABOUT,
          9: "page " + PAGE_SETTINGS_ADVANCED,
@@ -1228,10 +1257,9 @@ index 013b0df..9ffe4aa 100644
 +    },
 +    # Claro theme: fans (stock languageset page)
 +    31: {
-+        1: "toggle_fan",
-+        2: "guide_fan_fan3",
-+        3: "guide_fan_fan4",
-+        4: "guide_fan_fan5",
++        0: "go_back",  # not automatic on pages with custom_touch_actions
++        **{row: f"guide_fan_{fan}_down" for row, fan in enumerate(("fan", "fan3", "fan4", "fan5"), 1)},
++        **{row: f"guide_fan_{fan}_up" for row, fan in enumerate(("fan", "fan3", "fan4", "fan5"), 5)},
 +    },
 +    # Claro theme: advanced settings
 +    42: {
@@ -1251,12 +1279,16 @@ index 013b0df..9ffe4aa 100644
      # WiFi network list (component 0 is the back arrow)
      131: {
          **{row + 1: f"wifi_select_{row}" for row in range(8)},
-@@ -311,6 +336,21 @@ custom_touch_actions = {
+@@ -311,6 +335,25 @@ custom_touch_actions = {
          (24, 266, 248, 316): "firmware_restart",  # Firmware Restart button (new)
          (24, 320, 248, 370): "go_back",           # Back button
      },
 +    # Claro theme: the lower card, above the tabs
 +    PAGE_PREPARE_EXTRUDER: {(8, 318, 264, 412): "guide_change"},
++    PAGE_FANS: {
++        (8, 48 + 78 * row, 147, 118 + 78 * row): f"guide_fan_{fan}_toggle"
++        for row, fan in enumerate(("fan", "fan3", "fan4", "fan5"))
++    },
 +    PAGE_DIAGNOSTICS: {(0, 0, 78, 44): "go_back"},
 +    PAGE_CALIBRATION: {
 +        (0, 0, 78, 44): "go_back",
@@ -1275,10 +1307,10 @@ index 013b0df..9ffe4aa 100644
      # button sends no touch event in the stock firmware, so it goes by position
 diff --git a/tests/guide_test.py b/tests/guide_test.py
 new file mode 100644
-index 0000000..d43272c
+index 0000000..b00279c
 --- /dev/null
 +++ b/tests/guide_test.py
-@@ -0,0 +1,399 @@
+@@ -0,0 +1,427 @@
 +import asyncio
 +from types import SimpleNamespace
 +
@@ -1678,6 +1710,34 @@ index 0000000..d43272c
 +    with pytest.raises(ConnectionError):
 +        asyncio.run(GcodeResponseMixin.handle_screw_leveling(fake))
 +    assert sent == ["SET_HEATER_TEMPERATURE HEATER=heater_bed TARGET=0"]
++
++
++def test_fan_speed_steps_and_toggle(monkeypatch):
++    drawn = []
++
++    async def steps(fake):
++        async def draw(speeds):
++            drawn.append(list(speeds))
++
++        fake.display.show_fan_speeds = draw
++        fake.history.append("fans")
++        for action in ("fan3_toggle", "fan3_down", "fan3_down", "fan3_up", "fan3_toggle", "fan3_down", "fan_up"):
++            fake.handle_guide_action(f"guide_fan_{action}")
++        fake._guide_task = asyncio.ensure_future(REAL_SLEEP(0))
++
++    gcodes = run(steps, monkeypatch).gcodes
++    assert [g.split("SPEED=")[1] for g in gcodes[:-1]] == ["1.0", "0.9", "0.8", "0.9", "0.0", "0.0"]
++    assert gcodes[-1] == "M106 S26"
++    assert drawn[-1] == [0.1, 0.0, 0.0, 0.0]
++
++
++def test_fan_page_touch_areas():
++    from src.mapping import PAGE_FANS
++    from src.response_actions import custom_touch_actions, response_actions
++
++    assert response_actions[31][0] == "go_back"
++    assert (response_actions[31][1], response_actions[31][8]) == ("guide_fan_fan_down", "guide_fan_fan5_up")
++    assert custom_touch_actions[PAGE_FANS][(8, 126, 147, 196)] == "guide_fan_fan3_toggle"
 diff --git a/tests/wifi_test.py b/tests/wifi_test.py
 index 10c923e..154b80b 100644
 --- a/tests/wifi_test.py
