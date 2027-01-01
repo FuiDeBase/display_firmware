@@ -1,0 +1,9 @@
+{
+  "name": "Claro",
+  "version": "1.2.16",
+  "display_type": "elegoo",
+  "model_name": "theme",
+  "author": "Luiz",
+  "description": "Light phone-like theme for the Neptune 4 Max, with Brazilian Portuguese. Based on Expressive by Ginobeano.",
+  "supported_models": ["N4Max"]
+}

@@ -1,0 +1,1881 @@
+diff --git a/src/colors.py b/src/colors.py
+index c695e34..573fccf 100644
+--- a/src/colors.py
++++ b/src/colors.py
+@@ -1,11 +1,12 @@
+-BACKGROUND_GRAY = 10665
+-BACKGROUND_DIALOG = 17070
++# Claro theme: light background, dark text
++BACKGROUND_GRAY = 61342
++BACKGROUND_DIALOG = 61342
+ BACKGROUND_WARNING = 58788
+ BACKGROUND_ERROR = 55296
+ BACKGROUND_SUCCESS = 15815
+ 
+-TEXT_NORMAL = 65535
+-TEXT_WARNING = 64832
+-TEXT_ERROR = 64365  # light red (255,111,107): ~4.5:1 on BACKGROUND_GRAY, pure red 63488 was ~3:1
+-TEXT_SUCCESS = 22346
+-TEXT_HIGHLIGHT = 65328  # light yellow (255,230,128)
++TEXT_NORMAL = 4291
++TEXT_WARNING = 45601
++TEXT_ERROR = 49411
++TEXT_SUCCESS = 3015
++TEXT_HIGHLIGHT = 4895
+diff --git a/src/controller/actions.py b/src/controller/actions.py
+index 78d7574..3dc166d 100644
+--- a/src/controller/actions.py
++++ b/src/controller/actions.py
+@@ -63,6 +63,8 @@ class ActionsMixin:
+             self.send_gcode(gcode)
+         elif action == "go_back":
+             self._loop.create_task(self._go_back())
++        elif action.startswith("guide_"):
++            self.handle_guide_action(action)
+         elif action.startswith("wifi_"):
+             self.handle_wifi_action(action)
+         elif action.startswith("page"):
+diff --git a/src/controller/common.py b/src/controller/common.py
+index ab62b47..d277251 100644
+--- a/src/controller/common.py
++++ b/src/controller/common.py
+@@ -29,6 +29,8 @@ from src.mapping import (
+     PAGE_PRINTING_SPEED,
+     PAGE_PRINTING_ADJUST,
+     PAGE_OVERLAY_LOADING,
++    PAGE_FILAMENT_MATERIAL,
++    PAGE_GUIDE,
+ )
+ 
+ 
+@@ -73,7 +75,7 @@ TABBED_PAGES = [
+     PAGE_PRINTING_SPEED,
+ ]
+ 
+-TRANSITION_PAGES = [PAGE_OVERLAY_LOADING]
++TRANSITION_PAGES = [PAGE_OVERLAY_LOADING, PAGE_FILAMENT_MATERIAL, PAGE_GUIDE]
+ 
+ SUPPORTED_PRINTERS = [MODEL_N4_REGULAR, MODEL_N4_PRO, MODEL_N4_PLUS, MODEL_N4_MAX]
+ 
+diff --git a/src/controller/controller.py b/src/controller/controller.py
+index 2f4ce81..9edb1f6 100644
+--- a/src/controller/controller.py
++++ b/src/controller/controller.py
+@@ -35,6 +35,7 @@ from src.controller.listener import ListenerMixin
+ from src.controller.display_events import DisplayEventsMixin
+ from src.controller.status import StatusMixin
+ from src.controller.gcode_responses import GcodeResponseMixin
++from src.controller.guide import GuideMixin
+ from src.controller.wifi_settings import WifiSettingsMixin
+ 
+ 
+@@ -50,6 +51,7 @@ class DisplayController(
+     StatusMixin,
+     GcodeResponseMixin,
+     WifiSettingsMixin,
++    GuideMixin,
+ ):
+     last_config_change = 0
+     filament_sensor_name = "filament_sensor"
+@@ -98,6 +100,7 @@ class DisplayController(
+         self.files_page = 0
+ 
+         self._init_wifi_settings()
++        self._init_guide()
+ 
+         self.printing_selected_heater = "extruder"
+         self.printing_target_temps = {
+@@ -140,7 +143,7 @@ class DisplayController(
+ 
+         self._speed_lock = asyncio.Lock()
+ 
+-        self.REQUEST_TIMEOUT = 1200  # seconds 
++        self.REQUEST_TIMEOUT = 3600  # seconds; the bed PID takes long 
+         self._cleanup_task = None
+ 
+         self._last_thumbnail_request = None
+diff --git a/src/controller/gcode_responses.py b/src/controller/gcode_responses.py
+index a0775f8..960314f 100644
+--- a/src/controller/gcode_responses.py
++++ b/src/controller/gcode_responses.py
+@@ -10,6 +10,7 @@ from src.mapping import (
+     PAGE_OVERLAY_LOADING,
+ )
+ from src.colors import BACKGROUND_SUCCESS, BACKGROUND_WARNING
++from src.controller.guide import HEATER_OFF
+ from src.controller.common import (
+     logger,
+ )
+@@ -22,9 +23,13 @@ class GcodeResponseMixin:
+         self.leveling_mode = "screw"
+         self.screw_levels = {}
+         self.screw_probe_count = 0
+-        await self._send_moonraker_request(
+-            "printer.gcode.script", {"script": "BED_LEVEL_SCREWS_TUNE"}
+-        )
++        try:
++            await self._send_moonraker_request(
++                "printer.gcode.script", {"script": "BED_LEVEL_SCREWS_TUNE"}
++            )
++        finally:
++            # The macro leaves the bed on
++            self._send_until_done(HEATER_OFF.format("heater_bed"))
+         await self.display.draw_completed_screw_leveling(self.screw_levels)
+ 
+     async def handle_zprobe_leveling(self):
+@@ -40,12 +45,13 @@ class GcodeResponseMixin:
+         await self._go_back()
+ 
+     async def handle_gcode_response(self, response):
++        self.guide_gcode_response(response)
+         if self.leveling_mode == "screw":
+             if "probe: at" in response:
+                 self.screw_probe_count += 1
+                 self._loop.create_task(
+                     self.display.update_screw_level_description(
+-                        f"Probing Screw No. ({ceil(self.screw_probe_count/3)})..."
++                        f"Medindo parafuso ({ceil(self.screw_probe_count/3)})..."
+                     )
+                 )
+             if "screw (base) :" in response:
+@@ -102,7 +108,7 @@ class GcodeResponseMixin:
+                 # page and leave the display stuck on the KAMP screen.
+                 await self._navigate_to_page(PAGE_PRINTING_KAMP, clear_history=True)
+             self._loop.create_task(
+-                self.display.update_kamp_text("Scanning bed surface...")
++                self.display.update_kamp_text("Medindo a mesa...")
+             )
+         elif response.startswith("// probe: at"):
+             # Skip all probe messages during rapid scan to avoid overwhelming the system
+@@ -134,7 +140,7 @@ class GcodeResponseMixin:
+                 )
+                 self._loop.create_task(
+                     self.display.update_kamp_text(
+-                        f"Probing... ({self.bed_leveling_probed_count}/{self.bed_leveling_counts[0]*self.bed_leveling_counts[1]})"
++                        f"Medindo... ({self.bed_leveling_probed_count}/{self.bed_leveling_counts[0]*self.bed_leveling_counts[1]})"
+                     )
+                 )
+ 
+@@ -150,7 +156,7 @@ class GcodeResponseMixin:
+             # Draw boxes if we received probe counts (some probes send both rapid scan AND counts)
+             if self._rapid_scan_mode:
+                 self._loop.create_task(
+-                    self.display.update_kamp_text("Scan complete!")
++                    self.display.update_kamp_text("Medição pronta!")
+                 )
+ 
+             self.bed_leveling_probed_count = 0
+diff --git a/src/controller/guide.py b/src/controller/guide.py
+new file mode 100644
+index 0000000..b33a351
+--- /dev/null
++++ b/src/controller/guide.py
+@@ -0,0 +1,413 @@
++"""Guided steps on the Claro theme: fans, filament change, calibration and tests."""
++
++import asyncio
++import re
++
++from src.config import TEMP_DEFAULTS
++from src.mapping import (
++    PAGE_FANS,
++    PAGE_FILAMENT_MATERIAL,
++    PAGE_DIAGNOSTICS,
++    PAGE_GUIDE,
++    PAGE_LEVELING_SCREW_ADJUST,
++    PAGE_LEVELING_Z_OFFSET_ADJUST,
++)
++from src.controller.common import logger
++
++GUIDE_IDLE_SECONDS = 600  # nobody answered: turn the nozzle off
++HEAT_TIMEOUT_SECONDS = {"extruder": 600, "heater_bed": 2400}
++HEATER_OFF = "SET_HEATER_TEMPERATURE HEATER={} TARGET=0"
++OFF_RETRIES = 300
++AUX_FANS = ("fan3", "fan4", "fan5")
++FANS = ("fan", *AUX_FANS)  # rows of the fans page
++HOST_SENSOR = "temperature_sensor RockchipHost"
++BOARD_SENSOR = "temperature_sensor STM32MCU"
++DIAGNOSTICS_SECONDS = 2
++# Title of the guided step and the icon next to it
++GUIDES = {
++    "guide_change": ("Trocar filamento", "nozzle"),
++    "guide_load": ("Carregar", "nozzle"),
++    "guide_unload": ("Descarregar", "nozzle"),
++    "guide_pid_extruder": ("PID do bico", "heat"),
++    "guide_pid_heater_bed": ("PID da mesa", "heat"),
++    "guide_shaper": ("Input shaper", "vibration"),
++    "guide_move_full": ("Malha da mesa", "mesh"),
++    "guide_move_screws": ("Parafusos", "warning"),
++    "guide_move_zoffset": ("Z-offset", "warning"),
++    "guide_tests": ("Testes", "tests"),
++}
++MOVE_WARNING = "{what}\r\rEla está em pé e com\ra mesa livre?"
++TESTS = (
++    ("Ventoinha da peça", "M106 S255", "M106 S0"),
++    ("Ventoinha extra 1", "SET_FAN_SPEED FAN=fan3 SPEED=1", "SET_FAN_SPEED FAN=fan3 SPEED=0"),
++    ("Ventoinha extra 2", "SET_FAN_SPEED FAN=fan4 SPEED=1", "SET_FAN_SPEED FAN=fan4 SPEED=0"),
++    ("Ventoinha extra 3", "SET_FAN_SPEED FAN=fan5 SPEED=1", "SET_FAN_SPEED FAN=fan5 SPEED=0"),
++    ("Luz do cabeçote", "PART_LIGHT_ON", "PART_LIGHT_OFF"),
++    ("Luz da estrutura", "FRAME_LIGHT_ON", "FRAME_LIGHT_OFF"),
++    ("Apito", "M300 S2000 P300", None),
++)
++
++
++class GuideError(Exception):
++    """The printer refused or interrupted a step."""
++
++
++def _short_error(error):
++    """Klipper's message, without what would break the panel's string."""
++    text = str(error)
++    found = re.search(r"'message': ['\"](.*?)['\"][,}]", text)
++    return re.sub(r'["\\\r\n]', " ", found[1] if found else text)[:90]
++
++
++class GuideMixin:
++    """Fans page, guided filament change and confirmation before moving."""
++
++    def _init_guide(self):
++        self.fan_speeds = {name: 0.0 for name in FANS}
++        self._last_fan_speeds = {name: 1.0 for name in FANS}
++        self._guide_task = None
++        self._guide_title = ("", "nozzle")
++        self._diagnostics_task = None
++        self._guide_answer = None
++        self._guide_cancellable = True
++        self._guide_stoppable = False
++        self._guide_shapers = {}
++        self._guide_off_tasks = set()
++
++    def handle_guide_action(self, action):
++        if action.startswith("guide_fan_"):
++            name, change = action[len("guide_fan_"):].split("_")
++            self._change_fan(name, change)
++        elif action == "guide_diagnostics":
++            if self._diagnostics_task and not self._diagnostics_task.done():
++                self._diagnostics_task.cancel()
++            self._diagnostics_task = self._loop.create_task(self._diagnostics())
++        elif action in GUIDES:
++            self._start_guide(GUIDES[action], self._guarded(self._guide_steps(action)))
++        elif action.startswith("guide_answer_"):
++            if self._guide_answer and not self._guide_answer.done():
++                self._guide_answer.set_result(action[len("guide_answer_"):])
++            elif action == "guide_answer_cancel":
++                if self._guide_task and not self._guide_task.done():
++                    # A macro that is already pushing filament can't be interrupted
++                    if self._guide_cancellable:
++                        self._guide_task.cancel()
++                    elif self._guide_stoppable:
++                        self.execute_action("emergency_stop")
++                else:
++                    self._loop.create_task(self._go_back())
++
++    def _change_fan(self, name, change):
++        speed = self.fan_speeds[name]
++        if change == "toggle":
++            if speed:
++                self._last_fan_speeds[name] = speed
++            speed = 0.0 if speed else self._last_fan_speeds[name]
++        else:
++            speed = min(max(0.0, round(speed + (0.1 if change == "up" else -0.1), 1)), 1.0)
++        self.fan_speeds[name] = speed  # so that quick taps add up
++        if name == "fan":
++            self.send_gcode(f"M106 S{round(speed * 255)}")
++        else:
++            self.send_gcode(f"SET_FAN_SPEED FAN={name} SPEED={speed}")
++        self._loop.create_task(self.show_fan_speeds())
++
++    async def show_fan_speeds(self):
++        if await self._get_current_page() == PAGE_FANS:
++            await self.display.show_fan_speeds([self.fan_speeds[name] for name in FANS])
++
++    def _guide_steps(self, action):
++        if action in ("guide_change", "guide_load", "guide_unload"):
++            return self._filament(action[len("guide_"):])
++        if action.startswith("guide_move_"):
++            return self._confirm_move(action[len("guide_move_"):])
++        if action.startswith("guide_pid_"):
++            return self._pid(action[len("guide_pid_"):])
++        return self._input_shaper() if action == "guide_shaper" else self._tests()
++
++    def _start_guide(self, title, steps):
++        old = self._guide_task
++        if old and not old.done():
++            if not self._guide_answer:
++                steps.close()
++                return
++            # Its question was left behind by something else changing the page
++            old.cancel()
++        self._guide_task = self._loop.create_task(self._after(old, title, steps))
++
++    async def _after(self, old, title, steps):
++        if old and not old.done():
++            await asyncio.wait([old])
++        self._guide_title = title
++        await steps
++
++    async def _on_guide_page(self):
++        return await self._get_current_page() in (PAGE_GUIDE, PAGE_FILAMENT_MATERIAL)
++
++    async def _show_guide(self, text, left="Cancelar", right="", icon=None):
++        await self._navigate_to_page(PAGE_GUIDE)
++        title, default_icon = self._guide_title
++        await self.display.show_guide_header(title, icon or default_icon)
++        await self.display.show_guide(text, left, right)
++
++    async def _wait_answer(self, timeout=GUIDE_IDLE_SECONDS):
++        """'ok', 'cancel' or a material; no answer in time counts as cancel."""
++        self._guide_answer = self._loop.create_future()
++        try:
++            return await asyncio.wait_for(self._guide_answer, timeout)
++        except asyncio.TimeoutError:
++            return "cancel"
++        finally:
++            self._guide_answer = None
++
++    async def _leave_guide(self):
++        if await self._on_guide_page():
++            await self._go_back()
++
++    def _guide_blocked(self):
++        return self.current_state in ("printing", "paused")
++
++    async def _guarded(self, steps):
++        """Run steps unless a print is running, and say so if the printer refuses one."""
++        try:
++            if self._guide_blocked():
++                steps.close()
++                await self._show_guide("Há uma impressão\rem andamento.", left="Voltar")
++                await self._wait_answer()
++                return
++            await steps
++        except (GuideError, ConnectionError, asyncio.TimeoutError) as e:
++            logger.error(f"Guided step stopped: {e}")
++            if await self._on_guide_page():
++                await self._show_guide(f"Não terminou.\r\r{_short_error(e)}", left="Voltar")
++                await self._wait_answer()
++        finally:
++            steps.close()
++            await self._leave_guide()
++
++    async def _confirmed(self, what):
++        await self._show_guide(MOVE_WARNING.format(what=what), right="Continuar", icon="warning")
++        return await self._wait_answer() == "ok" and await self._on_guide_page()
++
++    async def _confirm_move(self, what):
++        if what == "full":
++            material = await self._ask_material("Malha da mesa\rpara qual filamento?")
++            if material not in TEMP_DEFAULTS:
++                return
++            bed = self._material_temp(material, "heater_bed")
++            if not await self._confirmed(f"Vai aquecer a mesa a\r{bed} °C e se mover."):
++                return
++            self.leveling_mode = None
++            try:
++                await self._show_guide("Aquecendo a mesa")
++                await self._heat("heater_bed", bed)
++                await self._long_gcode(
++                    "Medindo a mesa.\rLeva alguns minutos.", "BED_MESH_CLEAR", "CG28", "BED_MESH_CALIBRATE"
++                )
++            finally:
++                self._send_until_done(HEATER_OFF.format("heater_bed"))
++            await self._ask_save("Malha pronta.")
++            return
++        text = "Vai aquecer a mesa\re se mover." if what == "screws" else "A impressora vai\rse mover."
++        if not await self._confirmed(text):
++            return
++        self.leveling_mode = None
++        await self._navigate_to_page(
++            PAGE_LEVELING_SCREW_ADJUST if what == "screws" else PAGE_LEVELING_Z_OFFSET_ADJUST
++        )
++
++    async def _long_gcode(self, text, *gcodes):
++        """Calibrations can't be cancelled by G-code, so the button is an emergency stop."""
++        self._guide_cancellable, self._guide_stoppable = False, True
++        try:
++            await self._show_guide(f"{text}\r\rParar trava a máquina\raté reiniciar.", left="Parar")
++            for gcode in gcodes:
++                await self._guide_gcode(gcode)
++        finally:
++            self._guide_cancellable, self._guide_stoppable = True, False
++
++    async def _ask_save(self, text):
++        await self._show_guide(f"{text}\r\rSalvar reinicia\ro Klipper.", left="Descartar", right="Salvar")
++        # Discarding also restarts: the new values are already in use until then
++        self.send_gcode("SAVE_CONFIG" if await self._wait_answer(timeout=None) == "ok" else "RESTART")
++
++    async def _pid(self, heater):
++        name = "o bico" if heater == "extruder" else "a mesa"
++        material = await self._ask_material("Calibrar para\rqual filamento?")
++        if material not in TEMP_DEFAULTS:
++            return
++        target = self._material_temp(material, heater)
++        if not await self._confirmed(f"Vai se mover e aquecer\r{name} a {target} °C."):
++            return
++        try:
++            await self._long_gcode(
++                f"Calibrando {name}\ra {target} °C. Demora.",
++                "CG28", "M106 S255", f"PID_CALIBRATE HEATER={heater} TARGET={target}",
++            )
++        finally:
++            self.send_gcode("M106 S0")
++        await self._ask_save("PID pronto.")
++
++    def guide_gcode_response(self, response):
++        found = re.search(r"Recommended shaper_type_(\w) = (\w+), shaper_freq_\w = ([\d.]+)", response)
++        if found:
++            self._guide_shapers[found[1]] = f"{found[1].upper()}: {found[2]} {found[3]} Hz"
++
++    async def _input_shaper(self):
++        if not await self._confirmed("Vai se mover e vibrar\rbastante."):
++            return
++        self._guide_shapers = {}
++        await self._long_gcode("Medindo a vibração.\rLeva alguns minutos.", "CG28", "SHAPER_CALIBRATE")
++        if not self._guide_shapers:
++            raise GuideError("sem resultado")
++        await self._ask_save("\r".join(self._guide_shapers[axis] for axis in sorted(self._guide_shapers)))
++
++    async def _diagnostics(self):
++        """Refresh the values until the page is left; only reads."""
++        await self._navigate_to_page(PAGE_DIAGNOSTICS)
++        sensor = f"filament_switch_sensor {self.filament_sensor_name}"
++        names = ("webhooks", sensor, "extruder", "heater_bed", HOST_SENSOR, BOARD_SENSOR)
++        while await self._get_current_page() == PAGE_DIAGNOSTICS:
++            try:
++                reply = await self._send_moonraker_request(
++                    "printer.objects.query", {"objects": {name: None for name in names}}
++                )
++            except (ConnectionError, asyncio.TimeoutError):
++                reply = {}
++            status = reply.get("result", {}).get("status", {})
++            ready = status.get("webhooks", {}).get("state") == "ready"
++            detected = status.get(sensor, {}).get("filament_detected")
++            rows = [
++                ("Pronta" if ready else "Com erro", ready),
++                ({True: "Presente", False: "Ausente"}.get(detected, "--"), detected),
++            ]
++            for name in names[2:]:
++                value = status.get(name, {}).get("temperature")
++                rows.append(("--" if value is None else f"{value:.0f} °C", None))
++            rows.append((self.display.ips.split(",")[0], None))
++            if await self._get_current_page() != PAGE_DIAGNOSTICS:
++                return
++            await self.display.show_diagnostics(rows)
++            await asyncio.sleep(DIAGNOSTICS_SECONDS)
++
++    async def _tests(self):
++        for name, turn_on, turn_off in TESTS:
++            await self._guide_gcode(turn_on)
++            try:
++                await self._show_guide(f"{name}\r\rFuncionou?", left="Sair", right="Próximo")
++                answer = await self._wait_answer()
++            finally:
++                if turn_off:
++                    self.send_gcode(turn_off)
++            if answer != "ok" or not await self._on_guide_page():
++                return
++
++    async def _guide_gcode(self, gcode):
++        response = await self._send_moonraker_request("printer.gcode.script", {"script": gcode})
++        if isinstance(response, dict) and "error" in response:
++            raise GuideError(str(response["error"]))
++
++    async def _ask_material(self, question):
++        await self._navigate_to_page(PAGE_FILAMENT_MATERIAL)
++        await self.display.show_material_question(question)
++        return await self._wait_answer()
++
++    def _material_temp(self, material, heater="extruder"):
++        section = f"temperatures.{material}"
++        if section in self.config:
++            return int(self.config[section][heater])
++        return TEMP_DEFAULTS[material][0 if heater == "extruder" else 1]
++
++    async def _heat(self, heater, target):
++        """Heat without a *_WAIT command, which would queue Cancel behind it."""
++        await self._guide_gcode(f"SET_HEATER_TEMPERATURE HEATER={heater} TARGET={target}")
++        name = "o bico" if heater == "extruder" else "a mesa"
++        waited = 0
++        while True:
++            await asyncio.sleep(1)
++            waited += 1
++            state = self.display.current_data.get(heater, {})
++            now = state.get("temperature") or 0
++            if not await self._on_guide_page():
++                raise GuideError("left the guide page")
++            if waited > 3 and not state.get("target"):
++                raise GuideError("heater was turned off")
++            if now >= target - 3:
++                return
++            if waited > HEAT_TIMEOUT_SECONDS[heater]:
++                raise GuideError("heating took too long")
++            await self.display.show_guide(f"Aquecendo {name}\r\r{now:.0f} de {target} °C", "Cancelar", "")
++
++    def _send_until_done(self, gcode):
++        """Turning a heater off must survive a lost connection to Moonraker."""
++        async def send():
++            for _ in range(OFF_RETRIES):
++                if gcode.startswith("SET_HEATER") and self._guide_blocked():
++                    return  # a print started meanwhile owns the heater
++                try:
++                    await self._guide_gcode(gcode)
++                    return
++                except (GuideError, ConnectionError, asyncio.TimeoutError) as e:
++                    logger.error(f"Retrying {gcode}: {e}")
++                    await asyncio.sleep(2)
++
++        task = self._loop.create_task(send())
++        self._guide_off_tasks.add(task)
++        task.add_done_callback(self._guide_off_tasks.discard)
++
++    async def _filament_macro(self, macro, target, text):
++        """Run LOAD_FILAMENT/UNLOAD_FILAMENT at our temperature, not at the last pause's."""
++        self._guide_cancellable = False
++        try:
++            await self._show_guide(text, left="")
++            await self._guide_gcode(f"SET_GCODE_VARIABLE MACRO={macro} VARIABLE=prev_temp VALUE={target}")
++            try:
++                await self._guide_gcode(macro)
++            finally:
++                await self._guide_gcode(f"SET_GCODE_VARIABLE MACRO={macro} VARIABLE=prev_temp VALUE=0")
++        finally:
++            self._guide_cancellable = True
++
++    async def _filament(self, mode):
++        """mode: "load", "unload" or "change" (unload, then load)."""
++        sensor_was_on = self.filament_sensor_state
++        touched = False
++        try:
++            old = await self._ask_material("Qual filamento\rvai colocar?" if mode == "load" else "Qual filamento está\rno bico agora?")
++            if old not in TEMP_DEFAULTS or not await self._on_guide_page():
++                return
++            touched = True
++            if sensor_was_on:
++                # Pulling the filament out would trigger the runout pause, which moves the axes
++                await self._guide_gcode(f"SET_FILAMENT_SENSOR SENSOR={self.filament_sensor_name} ENABLE=0")
++            target = self._material_temp(old)
++            await self._show_guide("Aquecendo o bico")
++            await self._heat("extruder", target)
++            if mode != "load":
++                await self._filament_macro("UNLOAD_FILAMENT", target, "Retirando filamento\r\rAguarde.")
++                await self.display.write("beep 500")
++                if mode == "unload":
++                    await self._show_guide("Pronto.\r\rPode tirar\ro filamento.", left="Concluir")
++                    await self._wait_answer()
++                    return
++                new = await self._ask_material("Tire o filamento.\rQual vai colocar?")
++                if new not in TEMP_DEFAULTS or not await self._on_guide_page():
++                    return
++                # The old plastic still has to melt to be purged
++                target = max(target, self._material_temp(new))
++                await self._show_guide("Aquecendo o bico")
++                await self._heat("extruder", target)
++            await self.display.write("beep 500")
++            await self._show_guide(
++                "Empurre o filamento\raté ele parar.", right="Já coloquei"
++            )
++            while await self._wait_answer() == "ok" and await self._on_guide_page():
++                await self._filament_macro("LOAD_FILAMENT", target, "Puxando filamento\r\rAguarde.")
++                await self._show_guide(
++                    "A cor saiu limpa?\r\rO bico está quente.", left="Concluir", right="Purgar mais"
++                )
++        finally:
++            if touched:
++                self._send_until_done(HEATER_OFF.format("extruder"))
++                if sensor_was_on:
++                    self._send_until_done(f"SET_FILAMENT_SENSOR SENSOR={self.filament_sensor_name} ENABLE=1")
+diff --git a/src/controller/listener.py b/src/controller/listener.py
+index 51f8825..3f3e455 100644
+--- a/src/controller/listener.py
++++ b/src/controller/listener.py
+@@ -3,6 +3,7 @@
+ import asyncio
+ import traceback
+ 
++from src.controller.guide import AUX_FANS
+ from src.controller.common import (
+     logger,
+ )
+@@ -56,6 +57,7 @@ class ListenerMixin:
+                             "gcode_move": ["extrude_factor", "speed_factor", "homing_origin"],
+                             "motion_report": ["live_position", "live_velocity"],
+                             "fan": ["speed"],
++                            **{f"fan_generic {name}": ["speed"] for name in AUX_FANS},
+                             "heater_bed": ["temperature", "target"],
+                             "extruder": ["temperature", "target"],
+                             "heater_generic heater_bed_outer": ["temperature", "target"],
+diff --git a/src/controller/navigation.py b/src/controller/navigation.py
+index 7b61322..9b25694 100644
+--- a/src/controller/navigation.py
++++ b/src/controller/navigation.py
+@@ -12,6 +12,7 @@ from src.mapping import (
+     PAGE_LEVELING_SCREW_ADJUST,
+     PAGE_LEVELING_Z_OFFSET_ADJUST,
+     PAGE_SETTINGS_WIFI,
++    PAGE_FANS,
+     PAGE_CONFIRM_PRINT,
+     PAGE_PRINTING,
+     PAGE_PRINTING_KAMP,
+@@ -80,6 +81,8 @@ class NavigationMixin:
+             )
+         elif current_page == PAGE_LEVELING:
+             self.leveling_mode = None
++        elif current_page == PAGE_FANS:
++            await self.show_fan_speeds()
+         elif current_page == PAGE_SETTINGS_WIFI:
+             await self.show_wifi_settings()
+         elif current_page == PAGE_LEVELING_SCREW_ADJUST:
+diff --git a/src/controller/status.py b/src/controller/status.py
+index c1b1232..18390e9 100644
+--- a/src/controller/status.py
++++ b/src/controller/status.py
+@@ -11,6 +11,7 @@ from src.mapping import (
+     PAGE_OVERLAY_LOADING,
+     format_time,
+ )
++from src.controller.guide import FANS
+ from src.controller.common import (
+     logger,
+     PRINTING_PAGES,
+@@ -224,7 +225,7 @@ class StatusMixin:
+                 logger.info("Bed mesh update received from Moonraker - bed leveling complete")
+                 if self._rapid_scan_mode:
+                     self._loop.create_task(
+-                        self.display.update_kamp_text("Scan complete!")
++                        self.display.update_kamp_text("Medição pronta!")
+                     )
+                 self.bed_leveling_probed_count = 0
+                 self.bed_leveling_counts = self.full_bed_leveling_counts
+@@ -286,6 +287,15 @@ class StatusMixin:
+             self.printing_target_speeds["fan"] = float(new_data["fan"]["speed"])
+             needs_speed_ui_update = True
+ 
++        fans_changed = False
++        for name in FANS:
++            speed = new_data.get(name if name == "fan" else f"fan_generic {name}", {}).get("speed")
++            if speed is not None:
++                self.fan_speeds[name] = float(speed)
++                fans_changed = True
++        if fans_changed:
++            self._loop.create_task(self.show_fan_speeds())
++
+         # Update other heating values, sensors, etc.
+         if f"filament_switch_sensor {self.filament_sensor_name}" in new_data:
+             sensor_data = new_data[f"filament_switch_sensor {self.filament_sensor_name}"]
+diff --git a/src/controller/wifi_settings.py b/src/controller/wifi_settings.py
+index 2e8ef72..deb4e8a 100644
+--- a/src/controller/wifi_settings.py
++++ b/src/controller/wifi_settings.py
+@@ -117,7 +117,7 @@ class WifiSettingsMixin:
+         if password is None:
+             logger.info(f"WiFi password for {ssid!r} has characters a WiFi password can't contain")
+             self._run_wifi_task(self._wifi_show_message(
+-                ssid, ["Password has a character", "WiFi passwords can't have"], error=True
++                ssid, ["Há um caractere", "inválido na senha"], error=True
+             ))
+             return
+         self._run_wifi_task(self._wifi_connect(ssid, password))
+@@ -161,12 +161,12 @@ class WifiSettingsMixin:
+                 )
+         elif action == "forget":
+             self._wifi_question = ("forget", ssid)
+-            self.display.stage_wifi_confirm("Forget?", f"Forget {ssid}")
++            self.display.stage_wifi_confirm("Esquecer?", f"Esquecer {ssid}")
+             await self._wifi_replace_page(PAGE_SETTINGS_WIFI_CONFIRM)
+ 
+     async def _wifi_ask_join_open(self, ssid):
+         self._wifi_question = ("join", ssid)
+-        self.display.stage_wifi_confirm("Open network", f"Join {ssid}")
++        self.display.stage_wifi_confirm("Rede aberta", f"Entrar {ssid}")
+         await self._navigate_to_page(PAGE_SETTINGS_WIFI_CONFIRM)
+ 
+     async def _wifi_answer(self, yes):
+@@ -186,10 +186,10 @@ class WifiSettingsMixin:
+             if await asyncio.to_thread(forget_wifi, ssid):
+                 self.display.invalidate_wifi_status()
+                 self.wifi_networks = await asyncio.to_thread(_load_networks, False)
+-                await self._wifi_show_message(ssid, ["Network forgotten"])
++                await self._wifi_show_message(ssid, ["Rede esquecida"])
+             else:
+                 await self._wifi_show_message(
+-                    ssid, await self._wifi_failure_lines("Could not forget it"), error=True
++                    ssid, await self._wifi_failure_lines("Não esqueceu"), error=True
+                 )
+ 
+     async def handle_wifi_keyboard_touch(self, x, y, pressed):
+@@ -248,11 +248,11 @@ class WifiSettingsMixin:
+         if status is None:
+             connected = next((n for n in self.wifi_networks if n["in_use"]), None)
+             if not radio_on:
+-                status = "WiFi off"
++                status = "Wi-Fi deslig."
+             elif connected:
+                 status = connected["ssid"]
+             else:
+-                status = "Not connected"
++                status = "Sem conexão"
+         await self.display.draw_wifi_list(
+             self.wifi_networks, self.wifi_page, status, ip,
+             lambda: self._wifi_on_page(PAGE_SETTINGS_WIFI), radio_on=radio_on,
+@@ -265,17 +265,17 @@ class WifiSettingsMixin:
+         service restart) fixes it.
+         """
+         if not await asyncio.to_thread(wifi_permitted):
+-            return "Need reboot"
++            return "Reinicie"
+         return default
+ 
+     async def _wifi_failure_lines(self, default):
+         if not await asyncio.to_thread(wifi_permitted):
+-            return ["Restart the printer", "to use WiFi settings"]
++            return ["Reinicie a impressora", "para usar o Wi-Fi"]
+         return [default]
+ 
+     async def _wifi_scan(self):
+         if not await asyncio.to_thread(wifi_radio_enabled):
+-            # Nothing to scan with; the list says "WiFi off"
++            # Nothing to scan with; the list says "Wi-Fi deslig."
+             self.wifi_networks = []
+             self.wifi_page = 0
+             self.wifi_status = None
+@@ -286,17 +286,17 @@ class WifiSettingsMixin:
+         if not await asyncio.to_thread(wifi_permitted):
+             # "dev wifi list --rescan yes" quietly skips a scan it isn't allowed
+             # to do and lists only what NetworkManager already knows
+-            self.wifi_status = "Need reboot"
++            self.wifi_status = "Reinicie"
+             await self._draw_wifi_list()
+             return
+-        self.wifi_status = "Scanning..."
++        self.wifi_status = "Buscando..."
+         await self._draw_wifi_list()
+         networks = await asyncio.to_thread(_load_networks, True)
+         if networks:
+             self.wifi_networks = networks
+             last_page = max(0, (len(networks) - 1) // WIFI_ROWS_PER_PAGE)
+             self.wifi_page = min(self.wifi_page, last_page)
+-        self.wifi_status = None if networks else await self._wifi_failure_status("Scan failed")
++        self.wifi_status = None if networks else await self._wifi_failure_status("Busca falhou")
+         await self._draw_wifi_list()
+ 
+     async def _wifi_select(self, network):
+@@ -324,13 +324,13 @@ class WifiSettingsMixin:
+         self.wifi_status = None
+         self.wifi_networks = await asyncio.to_thread(_load_networks, False)
+         if ok:
+-            lines = ["Connected"]
++            lines = ["Conectado"]
+         elif "Secrets were required" in output or "psk" in output:
+-            lines = ["Wrong password"]
++            lines = ["Senha errada"]
+         else:
+-            lines = await self._wifi_failure_lines("Could not connect")
++            lines = await self._wifi_failure_lines("Não conectou")
+         if fallback:
+-            lines.append(f"Reconnected to {fallback}")
++            lines.append(f"Voltou para {fallback}")
+         if await self._wifi_on_page(PAGE_OVERLAY_LOADING):
+             await self._wifi_show_message(ssid, lines, error=not ok)
+ 
+@@ -338,14 +338,14 @@ class WifiSettingsMixin:
+         if await asyncio.to_thread(wifi_radio_enabled):
+             # Off takes the printer offline, and only the screen can undo it
+             self._wifi_question = ("radio_off", None)
+-            self.display.stage_wifi_confirm("WiFi off?", "Turn WiFi off", "Keep it on")
++            self.display.stage_wifi_confirm("Desligar?", "Desligar Wi-Fi", "Manter ligado")
+             await self._navigate_to_page(PAGE_SETTINGS_WIFI_CONFIRM)
+             return
+         await self._wifi_set_radio(True)
+ 
+     async def _wifi_set_radio(self, enable):
+         if not await asyncio.to_thread(set_wifi_radio, enable):
+-            self.wifi_status = await self._wifi_failure_status("Not allowed")
++            self.wifi_status = await self._wifi_failure_status("Sem permissão")
+             await self._draw_wifi_list()
+             return
+         self.display.invalidate_wifi_status()
+diff --git a/src/elegoo_display/communicator.py b/src/elegoo_display/communicator.py
+index 1077cf7..68086d6 100644
+--- a/src/elegoo_display/communicator.py
++++ b/src/elegoo_display/communicator.py
+@@ -134,7 +134,7 @@ class ElegooDisplayCommunicator(ElegooScreensMixin, ElegooWifiScreensMixin, Disp
+                 if display_name == "MODEL_NAME":
+                     display_name = self.get_device_name()
+                 await self.write(
+-                    "xstr 12,20,180,20,1,65535,"
++                    "xstr 12,20,180,20,1,4291,"
+                     + str(BACKGROUND_GRAY)
+                     + ',0,1,1,"'
+                     + display_name
+@@ -157,7 +157,7 @@ class ElegooDisplayCommunicator(ElegooScreensMixin, ElegooWifiScreensMixin, Disp
+             )
+             await self.write("fill 0,400,320,60," + str(BACKGROUND_GRAY))
+             await self.write(
+-                "xstr 0,400,320,30,1,65535,"
++                "xstr 0,400,320,30,1,4291,"
+                 + str(BACKGROUND_GRAY)
+                 + ',1,1,1,"OpenNept4une"'
+             )
+@@ -176,14 +176,14 @@ class ElegooDisplayCommunicator(ElegooScreensMixin, ElegooWifiScreensMixin, Disp
+             await self.write("move printvalue,13,267,13,267,0,10")
+             await self.write("vis b[16],0")
+         elif current_page == PAGE_PRINTING_COMPLETE:
+-            await self.write('b[4].txt="Print Completed!"')
++            await self.write('b[4].txt="Impressão concluída!"')
+         elif current_page == PAGE_PRINTING_ADJUST:
+             await self.write('t9.txt="' + self.ips + '"')
+         elif current_page == PAGE_LEVELING:
+-            await self.write('b[12].txt="Leveling"')
+-            await self.write('b[18].txt="Screws Tilt Adjust"')
+-            await self.write('b[19].txt="Z-Probe Offset"')
+-            await self.write('b[20].txt="Full Bed Level"')
++            await self.write('b[12].txt="Nivelar"')
++            await self.write('b[18].txt="Parafusos da mesa"')
++            await self.write('b[19].txt="Z-offset"')
++            await self.write('b[20].txt="Malha da mesa"')
+             self.leveling_mode = None
+         elif current_page == PAGE_PRINTING_DIALOG_SPEED:
+             await self.write("b[3].maxval=200")
+@@ -191,11 +191,11 @@ class ElegooDisplayCommunicator(ElegooScreensMixin, ElegooWifiScreensMixin, Disp
+             await self.write("b[3].maxval=200")
+         elif current_page == PAGE_SHUTDOWN_DIALOG:
+             await self.write("fill 20,100,232,290," + str(BACKGROUND_DIALOG))  # Increased height to 290
+-            await self.write('xstr 24,104,224,50,1,65535,10665,1,1,1,"Shut Down Host"')
+-            await self.write('xstr 24,158,224,50,1,65535,10665,1,1,1,"Reboot Host"')
+-            await self.write('xstr 24,212,224,50,1,65535,10665,1,1,1,"Reboot Klipper"')
+-            await self.write('xstr 24,266,224,50,1,65535,10665,1,1,1,"Firmware Restart"')  # New option added
+-            await self.write('xstr 24,320,224,50,1,65535,10665,1,1,1,"Back"')  # Position remains at 320
++            await self.write('xstr 24,104,224,50,1,4291,61342,1,1,1,"Desligar"')
++            await self.write('xstr 24,158,224,50,1,4291,61342,1,1,1,"Reiniciar tudo"')
++            await self.write('xstr 24,212,224,50,1,4291,61342,1,1,1,"Reiniciar Klipper"')
++            await self.write('xstr 24,266,224,50,1,4291,61342,1,1,1,"Reiniciar firmware"')  # New option added
++            await self.write('xstr 24,320,224,50,1,4291,61342,1,1,1,"Voltar"')  # Position remains at 320
+ 
+     async def update_printing_heater_settings_ui(
+         self, printing_selected_heater, printing_target_temp
+@@ -343,11 +343,11 @@ class ElegooDisplayCommunicator(ElegooScreensMixin, ElegooWifiScreensMixin, Disp
+         page_size = 5
+         title = current_dir.split("/")[-1]
+         if title == "":
+-            title = "Files"
++            title = "Arquivos"
+         file_count = len(dir_contents)
+         if file_count == 0:
+             await self.write(
+-                f'{self.mapper.map_page(PAGE_FILES)}.b[11].txt="{title} (Empty)"'
++                f'{self.mapper.map_page(PAGE_FILES)}.b[11].txt="{title} (vazio)"'
+             )
+         else:
+             await self.write(
+@@ -391,9 +391,9 @@ class ElegooDisplayCommunicator(ElegooScreensMixin, ElegooWifiScreensMixin, Disp
+         )
+         info = []
+         if "layer_height" in metadata:
+-            info.append(f"Layer: {metadata['layer_height']}mm")
++            info.append(f"Camada: {metadata['layer_height']}mm")
+         if "estimated_time" in metadata:
+-            info.append(f"Time: {format_time(metadata['estimated_time'])}")
++            info.append(f"Tempo: {format_time(metadata['estimated_time'])}")
+         await self.write(
+             f'{self.mapper.map_page(PAGE_CONFIRM_PRINT)}.b[3].txt="{" ".join(info)}"'
+         )
+diff --git a/src/elegoo_display/mapper.py b/src/elegoo_display/mapper.py
+index 5510160..bbdc478 100644
+--- a/src/elegoo_display/mapper.py
++++ b/src/elegoo_display/mapper.py
+@@ -41,6 +41,11 @@ from src.mapping import (
+     PAGE_PRINTING_DIALOG_FLOW,
+     PAGE_OVERLAY_LOADING,
+     PAGE_LIGHTS,
++    PAGE_FANS,
++    PAGE_FILAMENT_MATERIAL,
++    PAGE_GUIDE,
++    PAGE_CALIBRATION,
++    PAGE_DIAGNOSTICS,
+     PAGE_SHUTDOWN_DIALOG,
+     format_temp,
+     format_time,
+@@ -48,6 +53,11 @@ from src.mapping import (
+ )
+ 
+ 
++def format_switch(value):
++    """Switch picture; a fan at any speed counts as on, a missing one as off."""
++    return "77" if value else "76"
++
++
+ class ElegooDisplayMapper(Mapper):
+     page_mapping = {
+         PAGE_MAIN: "main",
+@@ -94,6 +104,12 @@ class ElegooDisplayMapper(Mapper):
+         PAGE_PRINTING_DIALOG_FLOW: "flow_speed",
+         PAGE_OVERLAY_LOADING: "wifi_scaning",
+         PAGE_LIGHTS: "led",
++        # Stock pages no connector version uses, redrawn by the Claro theme
++        PAGE_FANS: "languageset",
++        PAGE_FILAMENT_MATERIAL: "speedsetvalue",
++        PAGE_GUIDE: "restart",
++        PAGE_DIAGNOSTICS: "motorsetting",  # only a picture, the values are drawn on it
++        PAGE_CALIBRATION: "speedsetting",  # only a picture: see custom_touch_actions
+     }
+ 
+     def __init__(self) -> None:
+@@ -257,7 +273,7 @@ class ElegooDisplayMapper(Mapper):
+                     MappingLeaf(
+                         [build_accessor(self.map_page(PAGE_SETTINGS), "fanstatue")],
+                         field_type="pic",
+-                        formatter=lambda x: "77" if int(x) == 1 else "76",
++                        formatter=format_switch,
+                     ),
+                 ]
+             },
+diff --git a/src/elegoo_display/screens.py b/src/elegoo_display/screens.py
+index f4479db..ab20da5 100644
+--- a/src/elegoo_display/screens.py
++++ b/src/elegoo_display/screens.py
+@@ -7,6 +7,8 @@ from src.mapping import (
+ )
+ from src.colors import (
+     TEXT_ERROR,
++    TEXT_HIGHLIGHT,
++    TEXT_NORMAL,
+     TEXT_SUCCESS,
+ )
+ 
+@@ -15,85 +17,94 @@ from src.colors import (
+ ZPROBE_HIDDEN_COMPONENTS = (17, 18, *range(2, 8), *range(22, 57))
+ 
+ 
++# Full page pictures of the Claro theme, cropped to the icon
++GUIDE_ICONS = {"nozzle": 368, "warning": 347, "heat": 351, "vibration": 353, "mesh": 354, "tests": 355}
++
++
++def _lines(text):
++    """The panel wants the two characters \\r as a line break."""
++    return text.replace("\r", "\\r")
++
++
+ class ElegooScreensMixin:
+     """Leveling, thumbnail, status and shutdown screens."""
+ 
+     async def draw_initial_screw_leveling(self):
+-        await self.write('b[1].txt="Screws Tilt Adjust"')
+-        await self.write('b[2].txt="Please Wait..."')
+-        await self.write('b[3].txt="Heating..."')
++        await self.write('b[1].txt="Parafusos da mesa"')
++        await self.write('b[2].txt="Aguarde..."')
++        await self.write('b[3].txt="Aquecendo..."')
+         await self.write("vis b[4],0")
+         await self.write("vis b[5],0")
+         await self.write("vis b[6],0")
+         await self.write("vis b[7],0")
+         await self.write("vis b[8],0")
+-        await self.write("fill 0,110,320,290,10665")
++        await self.write("fill 0,110,320,290,65535")
+ 
+     async def draw_completed_screw_leveling(self, screw_levels):
+-        await self.write('b[1].txt="Screws Tilt Adjust"')
+-        await self.write('b[2].txt="Adjust the screws as indicated"')
++        await self.write('b[1].txt="Parafusos da mesa"')
++        await self.write('b[2].txt="Gire como indicado"')
+         await self.write(
+-            'b[3].txt="01:20 means 1  turn and 20 mins\\rCW=clockwise\\rCCW=counter-clockwise"'
++            'b[3].txt="01:20 = 1 volta e 20 min\\rCW = horário\\rCCW = anti-horário"'
+         )
+         await self.write("vis b[4],0")
+         await self.write("vis b[5],0")
+         await self.write("vis b[6],0")
+         await self.write("vis b[7],0")
+         await self.write("vis b[8],1")
+-        await self.write("fill 0,110,320,290,10665")
++        await self.write("fill 0,110,320,290,65535")
+ 
+-        await self.write('xstr 12,320,100,20,1,65535,10665,1,1,1,"front left"')
++        await self.write('xstr 12,320,100,20,1,4291,65535,1,1,1,"frente esq."')
+         await self.draw_screw_level_info_at("12,340,100,20", screw_levels["front left"])
+ 
+-        await self.write('xstr 170,320,100,20,1,65535,10665,1,1,1,"front right"')
++        await self.write('xstr 170,320,100,20,1,4291,65535,1,1,1,"frente dir."')
+         await self.draw_screw_level_info_at("170,340,100,20", screw_levels["front right"])
+ 
+-        await self.write('xstr 12,120,100,20,1,65535,10665,1,1,1,"rear left"')
++        await self.write('xstr 12,120,100,20,1,4291,65535,1,1,1,"trás esq."')
+         await self.draw_screw_level_info_at("12,140,100,20", screw_levels["rear left"])
+ 
+-        await self.write('xstr 170,120,100,20,1,65535,10665,1,1,1,"rear right"')
++        await self.write('xstr 170,120,100,20,1,4291,65535,1,1,1,"trás dir."')
+         await self.draw_screw_level_info_at("170,140,100,20", screw_levels["rear right"])
+ 
+         if "center right" in screw_levels:
+-            await self.write('xstr 172,220,100,20,1,65535,10665,1,1,1,"center right"')
++            await self.write('xstr 172,220,100,20,1,4291,65535,1,1,1,"centro dir."')
+             await self.draw_screw_level_info_at("172,240,100,20", screw_levels["center right"])
+         if "center left" in screw_levels:
+-            await self.write('xstr 0,220,100,20,1,65535,10665,1,1,1,"center left"')
++            await self.write('xstr 0,220,100,20,1,4291,65535,1,1,1,"centro esq."')
+             await self.draw_screw_level_info_at("0,240,100,20", screw_levels["center left"])
+ 
+-        await self.write('xstr 106,214,60,60,1,65535,15319,1,1,1,"Retry"')
++        await self.write('xstr 106,214,60,60,1,65535,4895,1,1,1,"Repetir"')
+ 
+     async def draw_screw_level_info_at(self, position, level):
+         if level == "base":
+-            await self.write(f'xstr {position},0,65535,10665,1,1,1,"base"')
++            await self.write(f'xstr {position},0,4291,65535,1,1,1,"base"')
+         else:
+             color = TEXT_SUCCESS if int(level[-2:]) < 5 else TEXT_ERROR
+-            await self.write(f'xstr {position},0,{color},10665,1,1,1,"{level}"')
++            await self.write(f'xstr {position},0,{color},65535,1,1,1,"{level}"')
+ 
+     async def update_screw_level_description(self, text):
+         await self.write(f'b[3].txt="{text}"')
+ 
+     async def draw_initial_zprobe_leveling(self, z_probe_step, z_probe_distance):
+-        await self.write(f'{self.mapper.map_page(PAGE_LEVELING_Z_OFFSET_ADJUST)}.b[19].txt="Z-Probe"')
++        await self.write(f'{self.mapper.map_page(PAGE_LEVELING_Z_OFFSET_ADJUST)}.b[19].txt="Z-offset"')
+         # Hide the stock page's temperatures, Auxiliary/Automatic buttons and mesh grid
+         # so a touch can't redraw them over the fills below (#35)
+         for component in ZPROBE_HIDDEN_COMPONENTS:
+             await self.write(f"vis b[{component}],0")
+         # The button boxes are part of the page background image, so still paint over them
+-        await self.write("fill 0,250,320,320,10665")
+-        await self.write("fill 0,50,320,80,10665")
++        await self.write("fill 0,250,320,320,65535")
++        await self.write("fill 0,50,320,80,65535")
+         await self.update_zprobe_leveling_ui(z_probe_step, z_probe_distance)
+ 
+     async def update_zprobe_leveling_ui(self, z_probe_step, z_probe_distance):
+-        await self.write(f'{self.mapper.map_page(PAGE_LEVELING_Z_OFFSET_ADJUST)}.b[19].txt="Z-Probe"')
++        await self.write(f'{self.mapper.map_page(PAGE_LEVELING_Z_OFFSET_ADJUST)}.b[19].txt="Z-offset"')
+         await self.write(
+             f'{self.mapper.map_page(PAGE_LEVELING_Z_OFFSET_ADJUST)}.b[11].pic={7 + ["0.01", "0.1", "1"].index(z_probe_step)}'
+         )
+         await self.write(f'{self.mapper.map_page(PAGE_LEVELING_Z_OFFSET_ADJUST)}.b[20].txt="{z_probe_distance}"')
+ 
+     async def draw_kamp_page(self, bed_leveling_counts):
+-        await self.write("fill 0,45,272,340,10665")
+-        await self.write('xstr 0,0,272,50,1,65535,10665,1,1,1,"Creating Bed Mesh"')
++        await self.write("fill 0,45,272,340,65535")
++        await self.write('xstr 0,0,272,50,1,4291,65535,1,1,1,"Medindo a mesa"')
+         max_size = 264  # display width - 4px padding
+         x_probes = bed_leveling_counts[0]
+         y_probes = bed_leveling_counts[1]
+@@ -107,10 +118,10 @@ class ElegooScreensMixin:
+         self.bed_leveling_y_offset = 45 + (max_size - total_height) / 2
+         for x in range(0, x_probes):
+             for y in range(0, y_probes):
+-                await self.draw_kamp_box(x, y, 17037)
++                await self.draw_kamp_box(x, y, 54971)
+ 
+     async def update_kamp_text(self, text):
+-        await self.write(f'xstr 0,310,320,30,1,65535,10665,1,1,1,"{text}"')
++        await self.write(f'xstr 0,310,320,30,1,4291,65535,1,1,1,"{text}"')
+ 
+     async def draw_kamp_box_index(self, index, color, bed_leveling_counts):
+         if bed_leveling_counts[0] == 0:
+@@ -179,18 +190,18 @@ class ElegooScreensMixin:
+     async def show_bed_mesh_final(self):
+         await self.write("vis nozzletemp,0")
+         await self.write("vis bedtemp,0")
+-        await self.update_kamp_text("Bed Mesh completed")
++        await self.update_kamp_text("Malha pronta")
+         await self.write(
+-            'xstr 0,350,272,30,1,65535,10665,1,1,1,"Tap SAVE to update printer config and restart"'
++            'xstr 0,350,272,30,1,4291,65535,1,1,1,"SALVAR grava e reinicia"'
+         )
+-        await self.write('xstr 40,400,200,50,1,65535,15319,1,1,1,"SAVE"')
++        await self.write('xstr 40,400,200,50,1,65535,4895,1,1,1,"SALVAR"')
+ 
+     async def show_initial_shutdown_screen(self):
+-        await self.write("cls 44637")
++        await self.write("cls 65535")
+         await self.write(
+-            'xstr 8,220,256,20,1,54151,44637,1,1,1,"Please wait while your printer"'
++            'xstr 8,220,256,20,1,4291,65535,1,1,1,"Aguarde, a impressora"'
+         )
+-        await self.write('xstr 24,240,224,20,1,54151,44637,1,1,1,"shuts down."')
++        await self.write('xstr 24,240,224,20,1,4291,65535,1,1,1,"está desligando."')
+ 
+     async def show_shutdown_screens(self):
+         await self.show_initial_shutdown_screen()
+@@ -198,9 +209,9 @@ class ElegooScreensMixin:
+         self._write_without_response("delay=8000")
+         self._write_without_response("cls BLACK")
+         self._write_without_response(
+-            'xstr 24,220,224,20,1,54150,0,1,1,1,"It\'s now safe to turn off"'
++            'xstr 24,220,224,20,1,54150,0,1,1,1,"Já pode desligar"'
+         )
+-        self._write_without_response('xstr 24,240,224,20,1,54150,0,1,1,1,"your printer."')
++        self._write_without_response('xstr 24,240,224,20,1,54150,0,1,1,1,"a impressora."')
+ 
+     def _write_without_response(self, command):
+         # nextion 3.x replaced write_command() with _write_command_raw(), which takes bytes.
+@@ -209,3 +220,31 @@ class ElegooScreensMixin:
+             self.display._write_command_raw(command.encode("utf-8"))
+         else:
+             self.display.write_command(command)
++
++    async def show_material_question(self, question):
++        await self.write(f'speedsetvalue.t4.txt="{_lines(question)}"')
++
++    async def show_fan_speeds(self, speeds):
++        for row, speed in enumerate(speeds):
++            color = TEXT_HIGHLIGHT if speed else TEXT_NORMAL
++            await self.write(f'xstr 74,{82 + 78 * row},72,28,3,{color},65535,0,1,1,"{speed * 100:.0f}%"')
++
++    async def show_guide_header(self, title, icon):
++        await self.write(f'b[2].txt="{title}"')
++        await self.write(f"b[8].picc={GUIDE_ICONS[icon]}")
++
++    async def show_diagnostics(self, rows):
++        """One (text, good) per row of the page picture; good colours it, None doesn't."""
++        for row, (text, good) in enumerate(rows):
++            x = 140 if row < 6 else 66
++            color = {True: TEXT_SUCCESS, False: TEXT_ERROR}.get(good, TEXT_NORMAL)
++            await self.write(f'xstr {x},{64 + 60 * row},{252 - x},32,3,{color},65535,2,1,1,"{text}"')
++
++    async def show_guide(self, text, left, right):
++        """Fill the guide page; a button without text is hidden."""
++        await self.write(f'b[3].txt="{_lines(text)}"')
++        for label, component, parts in ((left, 5, "m0,t4"), (right, 1, "m1,t1")):
++            if label:
++                await self.write(f'b[{component}].txt="{label}"')
++            for part in parts.split(","):
++                await self.write(f"vis {part},{1 if label else 0}")
+diff --git a/src/elegoo_display/wifi_screens.py b/src/elegoo_display/wifi_screens.py
+index e88ce9e..176adcb 100644
+--- a/src/elegoo_display/wifi_screens.py
++++ b/src/elegoo_display/wifi_screens.py
+@@ -83,7 +83,7 @@ _KEYBOARD_SYMBOL_KEYS = {
+     48: ("¢", ""),    # cent
+ }
+ 
+-# set_4_max: text of the "Factory Settings" row, reused for Temperature Settings
++# set_4_max: text of the "Factory Settings" row, reused for Temperatura
+ _SETTINGS_FACTORY_ROW_TEXT = 19
+ 
+ 
+@@ -128,9 +128,9 @@ class ElegooWifiScreensMixin:
+         """Texts for the saved network menu, for the next time it is shown."""
+         self._set_page_entry(PAGE_SETTINGS_WIFI_MENU, [
+             _text(_MENU_TITLE, ssid, 20),
+-            _text(_MENU_ROWS[0], "Connected" if connected else "Connect"),
+-            _text(_MENU_ROWS[1], f"Auto-connect: {'On' if autoconnect else 'Off'}"),
+-            _text(_MENU_ROWS[2], "Forget network"),
++            _text(_MENU_ROWS[0], "Conectado" if connected else "Conectar"),
++            _text(_MENU_ROWS[1], f"Automático: {'Sim' if autoconnect else 'Não'}"),
++            _text(_MENU_ROWS[2], "Esquecer rede"),
+         ])
+ 
+     async def _write_while_on(self, commands, still_on_page):
+@@ -153,7 +153,7 @@ class ElegooWifiScreensMixin:
+         commands = self.page_entry_commands(self.mapper.map_page(PAGE_SETTINGS_WIFI_MENU))
+         await self._write_while_on(commands, still_on_page)
+ 
+-    def stage_wifi_confirm(self, title, yes, no="Cancel"):
++    def stage_wifi_confirm(self, title, yes, no="Cancelar"):
+         self._set_page_entry(PAGE_SETTINGS_WIFI_CONFIRM, [
+             _text(_CONFIRM_TITLE, title, 12),
+             _text(_CONFIRM_ROWS[0], yes, 16),
+@@ -175,7 +175,7 @@ class ElegooWifiScreensMixin:
+     async def update_settings_page(self):
+         # Only set_4_max needs this; the "set" page has its own Temperature row
+         if self.mapper.map_page(PAGE_SETTINGS) == "set_4_max":
+-            await self.write(f'b[{_SETTINGS_FACTORY_ROW_TEXT}].txt="Temperature Settings"')
++            await self.write(f'b[{_SETTINGS_FACTORY_ROW_TEXT}].txt="Temperatura"')
+ 
+     async def draw_wifi_list(self, networks, page, status, ip, still_on_page, radio_on=True):
+         """Fill the 8 rows of wifi_list with one page of networks.
+diff --git a/src/mapping.py b/src/mapping.py
+index b8bec78..848c2c2 100644
+--- a/src/mapping.py
++++ b/src/mapping.py
+@@ -24,6 +24,12 @@ PAGE_SETTINGS_WIFI_MESSAGE = "settings_wifi_message"  # result with an OK button
+ PAGE_SETTINGS_WIFI_ERROR = "settings_wifi_error"  # the same for a failure
+ 
+ 
++PAGE_FANS = "fans"
++PAGE_FILAMENT_MATERIAL = "filament_material"
++PAGE_CALIBRATION = "calibration"
++PAGE_DIAGNOSTICS = "diagnostics"
++PAGE_GUIDE = "guide"  # one text and up to two buttons
++
+ PAGE_CONFIRM_PRINT = "confirm_print"
+ PAGE_PRINTING = "printing"
+ PAGE_PRINTING_KAMP = "printing_kamp"
+diff --git a/src/response_actions.py b/src/response_actions.py
+index 013b0df..44faa62 100644
+--- a/src/response_actions.py
++++ b/src/response_actions.py
+@@ -8,8 +8,6 @@ from src.mapping import (
+     PAGE_SETTINGS_ABOUT,
+     PAGE_SETTINGS_ADVANCED,
+     PAGE_LEVELING,
+-    PAGE_LEVELING_SCREW_ADJUST,
+-    PAGE_LEVELING_Z_OFFSET_ADJUST,
+     PAGE_PRINTING_STOP,
+     PAGE_PRINTING_EMERGENCY_STOP,
+     PAGE_PRINTING_FILAMENT,
+@@ -19,6 +17,9 @@ from src.mapping import (
+     PAGE_PRINTING_DIALOG_FLOW,
+     PAGE_LIGHTS,
+     PAGE_SHUTDOWN_DIALOG,
++    PAGE_FANS,
++    PAGE_CALIBRATION,
++    PAGE_DIAGNOSTICS,
+     PAGE_SETTINGS_WIFI_ERROR,
+ )
+ 
+@@ -51,9 +52,9 @@ response_actions = {
+     },
+     # Level Picker
+     3: {
+-        7: "page " + PAGE_LEVELING_SCREW_ADJUST,
+-        8: "page " + PAGE_LEVELING_Z_OFFSET_ADJUST,
+-        9: "begin_full_bed_level",
++        7: "guide_move_screws",
++        8: "guide_move_zoffset",
++        9: "guide_move_full",
+     },
+     # Prepare Temperature (Pro Only)
+     6: {
+@@ -88,8 +89,9 @@ response_actions = {
+     },
+     # Prepare Extruder
+     9: {
+-        1: "extrude_+",
+-        2: "extrude_-",
++        0: "go_back",  # not automatic on pages with custom_touch_actions
++        1: "guide_load",
++        2: "guide_unload",
+         3: "page " + PAGE_PREPARE_MOVE,
+         4: "page " + PAGE_PREPARE_TEMP,
+     },
+@@ -117,7 +119,29 @@ response_actions = {
+         7: "page " + PAGE_SETTINGS_TEMPERATURE,
+         8: "page " + PAGE_SETTINGS_ABOUT,
+         9: "page " + PAGE_SETTINGS_ADVANCED,
+-    },
++        11: "page " + PAGE_FANS,
++    },
++    # Claro theme: fans (stock languageset page)
++    31: {
++        0: "go_back",  # not automatic on pages with custom_touch_actions
++        **{row: f"guide_fan_{fan}_down" for row, fan in enumerate(("fan", "fan3", "fan4", "fan5"), 1)},
++        **{row: f"guide_fan_{fan}_up" for row, fan in enumerate(("fan", "fan3", "fan4", "fan5"), 5)},
++    },
++    # Claro theme: advanced settings
++    42: {
++        2: "page " + PAGE_CALIBRATION,
++        3: "page " + PAGE_SHUTDOWN_DIALOG,
++    },
++    # Claro theme: filament material (stock speedsetvalue page)
++    55: {
++        0: "guide_answer_cancel",
++        4: "guide_answer_pla",
++        5: "guide_answer_abs",
++        6: "guide_answer_petg",
++        7: "guide_answer_tpu",
++    },
++    # Claro theme: guided step (stock restart page)
++    80: {1: "guide_answer_ok", 2: "guide_answer_cancel"},
+     # WiFi network list (component 0 is the back arrow)
+     131: {
+         **{row + 1: f"wifi_select_{row}" for row in range(8)},
+@@ -311,6 +335,25 @@ custom_touch_actions = {
+         (24, 266, 248, 316): "firmware_restart",  # Firmware Restart button (new)
+         (24, 320, 248, 370): "go_back",           # Back button
+     },
++    # Claro theme: the lower card, above the tabs
++    PAGE_PREPARE_EXTRUDER: {(8, 318, 264, 412): "guide_change"},
++    PAGE_FANS: {
++        (8, 48 + 78 * row, 147, 118 + 78 * row): f"guide_fan_{fan}_toggle"
++        for row, fan in enumerate(("fan", "fan3", "fan4", "fan5"))
++    },
++    PAGE_DIAGNOSTICS: {(0, 0, 78, 44): "go_back"},
++    PAGE_CALIBRATION: {
++        (0, 0, 78, 44): "go_back",
++        **{
++            (8 + 131 * (i % 2), 48 + 105 * (i // 2), 133 + 131 * (i % 2), 146 + 105 * (i // 2)): action
++            for i, action in enumerate((
++                "guide_pid_extruder", "guide_pid_heater_bed",
++                "guide_move_zoffset", "guide_move_screws",
++                "guide_move_full", "guide_shaper",
++                "guide_diagnostics", "guide_tests",
++            ))
++        },
++    },
+     "printing_kamp": {(40, 400, 230, 450): "save_config"},
+     # The input shaper "detection failed" page (121) used for WiFi failures: its
+     # button sends no touch event in the stock firmware, so it goes by position
+diff --git a/tests/guide_test.py b/tests/guide_test.py
+new file mode 100644
+index 0000000..ee414ab
+--- /dev/null
++++ b/tests/guide_test.py
+@@ -0,0 +1,427 @@
++import asyncio
++from types import SimpleNamespace
++
++import pytest
++
++import src.controller.guide as guide
++from src.controller.guide import GuideMixin
++from src.mapping import PAGE_FILAMENT_MATERIAL, PAGE_GUIDE
++
++
++class Fake(GuideMixin):
++    def __init__(self):
++        self._init_guide()
++        self._loop = asyncio.get_running_loop()
++        self.config = {"temperatures.abs": {"extruder": "245", "heater_bed": "110"}}
++        self.current_state = "standby"
++        self.filament_sensor_name = "fila"
++        self.filament_sensor_state = True
++        self.leveling_mode = "zprobe"
++        self.history = ["advanced"]
++        self.gcodes, self.actions, self.texts = [], [], []
++        self.fail_on = None
++        self.headers = []
++        self.heats = True
++        self.display = SimpleNamespace(
++            current_data={},
++            show_guide=self.show, show_guide_header=self.header, show_material_question=self.show, write=self.show,
++        )
++
++    async def header(self, title, icon):
++        self.headers.append((title, icon))
++
++    async def show(self, text, *_):
++        self.texts.append(text)
++
++    async def _get_current_page(self):
++        return self.history[-1]
++
++    async def _navigate_to_page(self, page):
++        self.history.append(page)
++
++    async def _go_back(self):
++        self.history = ["advanced"]
++
++    async def _send_moonraker_request(self, _, params):
++        gcode = params["script"]
++        self.gcodes.append(gcode)
++        if gcode == self.fail_on:
++            return {"error": {"message": "no"}}
++        if gcode.startswith("SET_HEATER"):
++            target = int(gcode.split("TARGET=")[1])
++            self.display.current_data[gcode.split("HEATER=")[1].split()[0]] = {"target": target, "temperature": target if self.heats else 20}
++        return {"result": "ok"}
++
++    def send_gcode(self, gcode):
++        self.gcodes.append(gcode)
++
++    def execute_action(self, action):
++        self.actions.append(action)
++
++    async def answer(self, value):
++        for _ in range(500):
++            if self._guide_answer and not self._guide_answer.done():
++                break
++            await REAL_SLEEP(0)
++        else:
++            pytest.fail(f"nothing asked before {value}")
++        self.handle_guide_action(f"guide_answer_{value}")
++        await REAL_SLEEP(0)
++
++
++REAL_SLEEP = asyncio.sleep
++OFF = "SET_HEATER_TEMPERATURE HEATER=extruder TARGET=0"
++
++
++def run(steps, monkeypatch):
++    monkeypatch.setattr(guide.asyncio, "sleep", lambda _: REAL_SLEEP(0))
++
++    async def main():
++        fake = Fake()
++        await steps(fake)
++        await asyncio.wait_for(fake._guide_task, 2)
++        for _ in range(20):
++            await REAL_SLEEP(0)
++        return fake
++
++    return asyncio.run(main())
++
++
++def test_filament_change(monkeypatch):
++    async def steps(fake):
++        fake.handle_guide_action("guide_change")
++        for answer in ("abs", "pla", "ok", "ok", "cancel"):
++            await fake.answer(answer)
++
++    fake = run(steps, monkeypatch)
++    heat = [g for g in fake.gcodes if "HEATER=extruder" in g]
++    # ABS is still in the nozzle, so PLA is loaded at the ABS temperature
++    assert [g.split("TARGET=")[1] for g in heat] == ["245", "245", "0"]
++    assert fake.gcodes.count("UNLOAD_FILAMENT") == 1
++    assert fake.gcodes.count("LOAD_FILAMENT") == 2
++    unload = fake.gcodes.index("UNLOAD_FILAMENT")
++    assert fake.gcodes[unload - 1].endswith("MACRO=UNLOAD_FILAMENT VARIABLE=prev_temp VALUE=245")
++    assert fake.gcodes[unload + 1].endswith("prev_temp VALUE=0")
++    assert "SENSOR=fila ENABLE=0" in fake.gcodes[0]
++    assert "SENSOR=fila ENABLE=1" in fake.gcodes[-1]
++    assert fake.history == ["advanced"]
++
++
++def test_cancel_while_heating_turns_heater_off(monkeypatch):
++    async def steps(fake):
++        fake.heats = False
++        fake.handle_guide_action("guide_change")
++        await fake.answer("pla")
++        for _ in range(10):
++            await REAL_SLEEP(0)
++        fake.handle_guide_action("guide_answer_cancel")
++        await asyncio.wait([fake._guide_task])
++        assert fake._guide_task.cancelled()
++        for _ in range(5):
++            await REAL_SLEEP(0)
++        assert OFF in fake.gcodes and "UNLOAD_FILAMENT" not in fake.gcodes
++        fake._guide_task = asyncio.ensure_future(REAL_SLEEP(0))
++
++    run(steps, monkeypatch)
++
++
++def test_macro_error_turns_heater_off(monkeypatch):
++    async def steps(fake):
++        fake.fail_on = "UNLOAD_FILAMENT"
++        fake.handle_guide_action("guide_change")
++        await fake.answer("pla")
++        await fake.answer("cancel")
++
++    fake = run(steps, monkeypatch)
++    assert OFF in fake.gcodes and "LOAD_FILAMENT" not in fake.gcodes
++
++
++def test_cancel_before_choosing_sends_nothing(monkeypatch):
++    async def steps(fake):
++        fake.handle_guide_action("guide_change")
++        await fake.answer("cancel")
++
++    assert run(steps, monkeypatch).gcodes == []
++
++
++@pytest.mark.parametrize("state,answer,moves", [
++    ("standby", "ok", True), ("standby", "cancel", False), ("printing", "cancel", False),
++])
++def test_moves_only_after_confirmation(monkeypatch, state, answer, moves):
++    async def steps(fake):
++        fake.current_state = state
++        fake.handle_guide_action("guide_move_full")
++        if state == "standby":
++            await fake.answer("abs")
++        await fake.answer(answer)
++        if moves:
++            await fake.answer("ok")
++
++    bed = "SET_HEATER_TEMPERATURE HEATER=heater_bed TARGET="
++    gcodes = run(steps, monkeypatch).gcodes
++    if not moves:
++        assert gcodes == []
++        return
++    assert gcodes[:4] == [bed + "110", "BED_MESH_CLEAR", "CG28", "BED_MESH_CALIBRATE"]
++    assert sorted(gcodes[4:]) == sorted([bed + "0", "SAVE_CONFIG"])
++
++
++def test_back_button_pages_are_known():
++    from src.response_actions import response_actions
++    from src.elegoo_display.mapper import ElegooDisplayMapper
++
++    assert ElegooDisplayMapper.page_mapping[PAGE_GUIDE] == "restart"
++    assert ElegooDisplayMapper.page_mapping[PAGE_FILAMENT_MATERIAL] == "speedsetvalue"
++    for page, component in ((3, 7), (3, 8), (3, 9)):
++        assert response_actions[page][component].startswith("guide_move_")
++
++
++@pytest.mark.parametrize("answer,final", [("ok", "SAVE_CONFIG"), ("cancel", "RESTART")])
++def test_pid_saves_only_when_asked(monkeypatch, answer, final):
++    async def steps(fake):
++        fake.handle_guide_action("guide_pid_heater_bed")
++        for value in ("abs", "ok", answer):
++            await fake.answer(value)
++
++    gcodes = run(steps, monkeypatch).gcodes
++    assert gcodes == ["CG28", "M106 S255", "PID_CALIBRATE HEATER=heater_bed TARGET=110", "M106 S0", final]
++
++
++def test_shaper_shows_result_and_reports_missing_sensor(monkeypatch):
++    async def steps(fake):
++        fake.handle_guide_action("guide_shaper")
++        send = fake._send_moonraker_request
++
++        async def reply(method, params):
++            if params["script"] == "SHAPER_CALIBRATE":
++                fake.guide_gcode_response("// Recommended shaper_type_x = mzv, shaper_freq_x = 62.2 Hz")
++            return await send(method, params)
++
++        fake._send_moonraker_request = reply
++        await fake.answer("ok")
++        await fake.answer("ok")
++
++    fake = run(steps, monkeypatch)
++    assert any("X: mzv 62.2 Hz" in t for t in fake.texts)
++    assert fake.gcodes[-1] == "SAVE_CONFIG"
++
++    async def missing(fake):
++        fake.fail_on = "SHAPER_CALIBRATE"
++        fake.handle_guide_action("guide_shaper")
++        await fake.answer("ok")
++        await fake.answer("cancel")
++
++    fake = run(missing, monkeypatch)
++    assert "SAVE_CONFIG" not in fake.gcodes and fake.texts[-1].startswith("Não terminou")
++
++
++def test_stop_during_calibration_is_an_emergency_stop(monkeypatch):
++    async def steps(fake):
++        release = asyncio.Event()
++        send = fake._send_moonraker_request
++
++        async def stuck(method, params):
++            if params["script"].startswith("PID"):
++                await release.wait()
++                return {"error": {"message": "Shutdown"}}
++            return await send(method, params)
++
++        fake._send_moonraker_request = stuck
++        fake.handle_guide_action("guide_pid_extruder")
++        await fake.answer("pla")
++        await fake.answer("ok")
++        for _ in range(10):
++            await REAL_SLEEP(0)
++        fake.handle_guide_action("guide_answer_cancel")
++        assert fake.actions == ["emergency_stop"]
++        release.set()
++        await fake.answer("cancel")
++
++    assert "SAVE_CONFIG" not in run(steps, monkeypatch).gcodes
++
++
++def test_tests_turn_each_thing_off_again(monkeypatch):
++    async def steps(fake):
++        fake.handle_guide_action("guide_tests")
++        await fake.answer("ok")
++        await fake.answer("cancel")
++
++    gcodes = run(steps, monkeypatch).gcodes
++    assert gcodes == ["M106 S255", "M106 S0", "SET_FAN_SPEED FAN=fan3 SPEED=1", "SET_FAN_SPEED FAN=fan3 SPEED=0"]
++
++
++def test_calibration_menu_covers_every_card():
++    from src.mapping import PAGE_CALIBRATION
++    from src.response_actions import custom_touch_actions
++
++    areas = custom_touch_actions[PAGE_CALIBRATION]
++    assert len(areas) == 9
++    assert areas[(139, 363, 264, 461)] == "guide_tests"
++
++
++def test_diagnostics_only_reads_and_stops_when_left(monkeypatch):
++    shown, asked = [], []
++
++    async def steps(fake):
++        fake.display.ips = "192.0.2.1"
++        fake.current_state = "printing"
++
++        async def reply(method, params=None):
++            asked.append(method)
++            return {"result": {"status": {
++                "webhooks": {"state": "ready"}, "extruder": {"temperature": 25.04},
++                "filament_switch_sensor fila": {"filament_detected": False},
++            }}}
++
++        async def draw(rows):
++            shown.append(rows)
++            if len(shown) == 2:
++                fake.history.append("calibration")
++
++        fake._send_moonraker_request = reply
++        fake.display.show_diagnostics = draw
++        fake.handle_guide_action("guide_diagnostics")
++        fake._guide_task = fake._diagnostics_task
++
++    assert run(steps, monkeypatch).gcodes == []
++    assert asked == ["printer.objects.query"] * 2
++    assert shown[0] == [
++        ("Pronta", True), ("Ausente", False), ("25 °C", None), ("--", None), ("--", None), ("--", None),
++        ("192.0.2.1", None)]
++
++
++def test_each_guide_has_its_own_title(monkeypatch):
++    async def steps(fake):
++        fake.handle_guide_action("guide_tests")
++        await fake.answer("cancel")
++
++    assert run(steps, monkeypatch).headers == [("Testes", "tests")]
++
++
++def test_guide_page_commands():
++    from src.elegoo_display.screens import ElegooScreensMixin
++
++    sent = []
++
++    class Panel(ElegooScreensMixin):
++        async def write(self, command):
++            sent.append(command)
++
++    asyncio.run(Panel().show_guide("a\rb", "Cancelar", ""))
++    assert sent[0] == 'b[3].txt="a\\rb"'
++    assert "vis t4,1" in sent and "vis t1,0" in sent and "vis m1,0" in sent
++
++
++def test_filament_change_lives_on_the_extruder_page():
++    from src.mapping import PAGE_CALIBRATION, PAGE_PREPARE_EXTRUDER
++    from src.response_actions import custom_touch_actions, response_actions
++
++    assert "guide_change" in custom_touch_actions[PAGE_PREPARE_EXTRUDER].values()
++    assert (response_actions[9][0], response_actions[9][1], response_actions[9][2]) == ("go_back", "guide_load", "guide_unload")
++    assert response_actions[42] == {2: "page " + PAGE_CALIBRATION, 3: "page shutdown_dialog"}
++
++
++@pytest.mark.parametrize("mode,answers,macros", [
++    ("load", ("pla", "ok", "cancel"), ["LOAD_FILAMENT"]),
++    ("unload", ("pla", "cancel"), ["UNLOAD_FILAMENT"]),
++])
++def test_load_and_unload_alone(monkeypatch, mode, answers, macros):
++    async def steps(fake):
++        fake.handle_guide_action(f"guide_{mode}")
++        for answer in answers:
++            await fake.answer(answer)
++
++    fake = run(steps, monkeypatch)
++    assert [g for g in fake.gcodes if g.endswith("LOAD_FILAMENT")] == macros
++    assert OFF in fake.gcodes
++
++
++def test_heater_off_survives_a_lost_connection_and_sensor_always_returns(monkeypatch):
++    async def steps(fake):
++        send = fake._send_moonraker_request
++        failures = [ConnectionError(), ConnectionError()]
++
++        async def flaky(method, params):
++            if params["script"] == OFF and failures:
++                raise failures.pop()
++            return await send(method, params)
++
++        fake._send_moonraker_request = flaky
++        fake.handle_guide_action("guide_unload")
++        await fake.answer("pla")
++        await fake.answer("cancel")
++
++    fake = run(steps, monkeypatch)
++    assert OFF in fake.gcodes
++    assert fake.gcodes.count("SET_FILAMENT_SENSOR SENSOR=fila ENABLE=1") == 1
++
++
++def test_print_started_meanwhile_keeps_heater_but_gets_sensor_back(monkeypatch):
++    async def steps(fake):
++        fake.handle_guide_action("guide_load")
++        await fake.answer("pla")
++        for _ in range(20):
++            await REAL_SLEEP(0)
++        fake.current_state = "printing"
++        fake.history.append("printing")
++        await fake.answer("ok")
++
++    fake = run(steps, monkeypatch)
++    assert OFF not in fake.gcodes
++    assert "SET_FILAMENT_SENSOR SENSOR=fila ENABLE=1" in fake.gcodes
++
++
++def test_abandoned_question_does_not_block_the_next_guide(monkeypatch):
++    async def steps(fake):
++        fake.handle_guide_action("guide_unload")
++        for _ in range(10):
++            await REAL_SLEEP(0)
++        fake.history.append("main")
++        fake.handle_guide_action("guide_tests")
++        for _ in range(10):
++            await REAL_SLEEP(0)
++        await fake.answer("cancel")
++
++    assert run(steps, monkeypatch).gcodes == ["M106 S255", "M106 S0"]
++
++
++def test_screw_leveling_turns_the_bed_off():
++    from unittest.mock import AsyncMock
++    from src.controller.gcode_responses import GcodeResponseMixin
++
++    sent = []
++    fake = SimpleNamespace(
++        _send_moonraker_request=AsyncMock(side_effect=ConnectionError), _send_until_done=sent.append,
++        display=SimpleNamespace(draw_completed_screw_leveling=AsyncMock()),
++    )
++    with pytest.raises(ConnectionError):
++        asyncio.run(GcodeResponseMixin.handle_screw_leveling(fake))
++    assert sent == ["SET_HEATER_TEMPERATURE HEATER=heater_bed TARGET=0"]
++
++
++def test_fan_speed_steps_and_toggle(monkeypatch):
++    drawn = []
++
++    async def steps(fake):
++        async def draw(speeds):
++            drawn.append(list(speeds))
++
++        fake.display.show_fan_speeds = draw
++        fake.history.append("fans")
++        for action in ("fan3_toggle", "fan3_down", "fan3_down", "fan3_up", "fan3_toggle", "fan3_down", "fan3_toggle", "fan3_toggle", "fan_up"):
++            fake.handle_guide_action(f"guide_fan_{action}")
++        fake._guide_task = asyncio.ensure_future(REAL_SLEEP(0))
++
++    gcodes = run(steps, monkeypatch).gcodes
++    assert [g.split("SPEED=")[1] for g in gcodes[:-1]] == ["1.0", "0.9", "0.8", "0.9", "0.0", "0.0", "0.9", "0.0"]
++    assert gcodes[-1] == "M106 S26"
++    assert drawn[-1] == [0.1, 0.0, 0.0, 0.0]
++
++
++def test_fan_page_touch_areas():
++    from src.mapping import PAGE_FANS
++    from src.response_actions import custom_touch_actions, response_actions
++
++    assert response_actions[31][0] == "go_back"
++    assert (response_actions[31][1], response_actions[31][8]) == ("guide_fan_fan_down", "guide_fan_fan5_up")
++    assert custom_touch_actions[PAGE_FANS][(8, 126, 147, 196)] == "guide_fan_fan3_toggle"
+diff --git a/tests/wifi_test.py b/tests/wifi_test.py
+index 10c923e..154b80b 100644
+--- a/tests/wifi_test.py
++++ b/tests/wifi_test.py
+@@ -247,7 +247,7 @@ async def test_secured_unknown_network_asks_for_password_then_connects():
+         await controller._wifi_task
+         mocks.connect_wifi.assert_called_once_with("Office", "secret123")
+         assert controller.history == [PAGE_SETTINGS_WIFI, PAGE_SETTINGS_WIFI_MESSAGE]
+-        assert controller.message() == ("Office", ["Connected"], False)
++        assert controller.message() == ("Office", ["Conectado"], False)
+ 
+         await controller.run("wifi_message_ok")
+     assert controller.history == [PAGE_SETTINGS_WIFI]
+@@ -264,7 +264,7 @@ async def test_saved_network_opens_its_menu():
+         await controller.run("wifi_menu_connect")
+     mocks.connect_wifi.assert_called_once_with("Office", None)
+     assert controller.history == [PAGE_SETTINGS_WIFI, PAGE_SETTINGS_WIFI_MESSAGE]
+-    assert controller.message() == ("Office", ["Connected"], False)
++    assert controller.message() == ("Office", ["Conectado"], False)
+ 
+ 
+ @pytest.mark.asyncio
+@@ -298,13 +298,13 @@ async def test_forget_asks_first():
+         await controller.run("wifi_select_1")
+         await controller.run("wifi_menu_forget")
+         assert controller.history == [PAGE_SETTINGS_WIFI, PAGE_SETTINGS_WIFI_CONFIRM]
+-        controller.display.stage_wifi_confirm.assert_called_once_with("Forget?", "Forget Office")
++        controller.display.stage_wifi_confirm.assert_called_once_with("Esquecer?", "Esquecer Office")
+         mocks.forget_wifi.assert_not_called()
+ 
+         await controller.run("wifi_confirm_yes")
+     mocks.forget_wifi.assert_called_once_with("Office")
+     assert controller.history == [PAGE_SETTINGS_WIFI, PAGE_SETTINGS_WIFI_MESSAGE]
+-    assert controller.message() == ("Office", ["Network forgotten"], False)
++    assert controller.message() == ("Office", ["Rede esquecida"], False)
+ 
+ 
+ @pytest.mark.asyncio
+@@ -324,7 +324,7 @@ async def test_open_network_asks_before_joining():
+     with nm() as mocks:
+         await controller.run("wifi_select_2")
+         assert controller.history == [PAGE_SETTINGS_WIFI, PAGE_SETTINGS_WIFI_CONFIRM]
+-        controller.display.stage_wifi_confirm.assert_called_once_with("Open network", "Join Cafe")
++        controller.display.stage_wifi_confirm.assert_called_once_with("Rede aberta", "Entrar Cafe")
+         mocks.connect_wifi.assert_not_called()
+ 
+         await controller.run("wifi_confirm_yes")
+@@ -347,10 +347,10 @@ async def test_dialog_actions_only_work_on_their_own_page(action):
+ 
+ @pytest.mark.asyncio
+ @pytest.mark.parametrize("result, message", [
+-    ((False, "Error: Secrets were required, but not provided", None), ["Wrong password"]),
+-    ((False, "Error: 802-11-wireless-security.psk: property is invalid", None), ["Wrong password"]),
+-    ((False, "Error: Secrets were required, but not provided", "Home"), ["Wrong password", "Reconnected to Home"]),
+-    ((False, "Error: Connection activation failed: timeout", "Home"), ["Could not connect", "Reconnected to Home"]),
++    ((False, "Error: Secrets were required, but not provided", None), ["Senha errada"]),
++    ((False, "Error: 802-11-wireless-security.psk: property is invalid", None), ["Senha errada"]),
++    ((False, "Error: Secrets were required, but not provided", "Home"), ["Senha errada", "Voltou para Home"]),
++    ((False, "Error: Connection activation failed: timeout", "Home"), ["Não conectou", "Voltou para Home"]),
+ ])
+ async def test_failed_connect_says_why(result, message):
+     controller = keyboard_open_on("Office")
+@@ -366,7 +366,7 @@ async def test_connect_without_permission_asks_for_a_restart():
+     with nm(connect=(False, "Error: Not authorized", None), permitted=False):
+         controller.handle_wifi_password("secret123")
+         await controller._wifi_task
+-    assert controller.message() == ("Office", ["Restart the printer", "to use WiFi settings"], True)
++    assert controller.message() == ("Office", ["Reinicie a impressora", "para usar o Wi-Fi"], True)
+ 
+ 
+ @pytest.mark.parametrize("component", [1, 2, 3, 8])
+@@ -442,7 +442,7 @@ async def test_impossible_password_is_not_sent_to_nmcli():
+         controller.handle_wifi_password("pass€word")
+         await controller._wifi_task
+     mocks.connect_wifi.assert_not_called()
+-    assert controller.message() == ("Office", ["Password has a character", "WiFi passwords can't have"], True)
++    assert controller.message() == ("Office", ["Há um caractere", "inválido na senha"], True)
+     assert controller.history == [PAGE_SETTINGS_WIFI, PAGE_SETTINGS_WIFI_ERROR]
+ 
+ 
+@@ -636,7 +636,7 @@ async def test_list_draws_lock_signal_and_saved_colours():
+ @pytest.mark.parametrize("radio_on, picc", [(True, 348), (False, 339)])
+ async def test_wifi_switch_shows_the_radio_state(radio_on, picc):
+     panel = FakeKeyboardPanel()
+-    await panel.draw_wifi_list([], 0, "WiFi off", None, AsyncMock(return_value=True), radio_on=radio_on)
++    await panel.draw_wifi_list([], 0, "Wi-Fi deslig.", None, AsyncMock(return_value=True), radio_on=radio_on)
+     assert panel.writes[0] == f"b[41].picc={picc}"
+ 
+ 
+@@ -665,20 +665,20 @@ async def test_pages_get_their_texts_as_they_open():
+     panel = FakeKeyboardPanel()
+     await panel.draw_wifi_list([], 0, "Home", "10.0.0.2", AsyncMock(return_value=True))
+     panel.stage_wifi_menu("Office", False, True)
+-    panel.stage_wifi_confirm("Forget?", "Forget Office")
+-    panel.stage_wifi_message("Office", ["Wrong password", "Reconnected to Home"], error=True)
++    panel.stage_wifi_confirm("Esquecer?", "Esquecer Office")
++    panel.stage_wifi_message("Office", ["Senha errada", "Voltou para Home"], error=True)
+     panel.stage_wifi_password("Office")
+     assert panel.page_entry_commands("wifi_list") == [
+         "b[41].picc=348", 'b[27].txt="Home"', 'b[28].txt="IP:10.0.0.2"',
+     ]
+     assert panel.page_entry_commands("134") == [
+-        'b[2].txt="Office"', 'b[4].txt="Connect"', 'b[7].txt="Auto-connect: On"', 'b[9].txt="Forget network"',
++        'b[2].txt="Office"', 'b[4].txt="Conectar"', 'b[7].txt="Automático: Sim"', 'b[9].txt="Esquecer rede"',
+     ]
+     assert panel.page_entry_commands("136") == [
+-        'b[2].txt="Forget?"', 'b[4].txt="Forget Office"', 'b[7].txt="Cancel"',
++        'b[2].txt="Esquecer?"', 'b[4].txt="Esquecer Office"', 'b[7].txt="Cancelar"',
+     ]
+     assert panel.page_entry_commands("121") == [
+-        'b[1].txt="Office"', 'b[3].txt="Wrong password\\rReconnected to Home"', 'b[4].txt="OK"',
++        'b[1].txt="Office"', 'b[3].txt="Senha errada\\rVoltou para Home"', 'b[4].txt="OK"',
+     ]
+     assert panel.page_entry_commands("125") == []  # the success page wasn't staged
+     assert panel.page_entry_commands("keybdA") == ['b[49].txt="Office"', 'b[35].txt=""', 'b[34].txt=""']
+@@ -726,7 +726,7 @@ async def test_turning_wifi_off_asks_first():
+         with patch("src.controller.wifi_settings.set_wifi_radio", mocks.set_wifi_radio):
+             await controller.run("wifi_toggle")
+             assert controller.history == [PAGE_SETTINGS_WIFI, PAGE_SETTINGS_WIFI_CONFIRM]
+-            controller.display.stage_wifi_confirm.assert_called_once_with("WiFi off?", "Turn WiFi off", "Keep it on")
++            controller.display.stage_wifi_confirm.assert_called_once_with("Desligar?", "Desligar Wi-Fi", "Manter ligado")
+             mocks.set_wifi_radio.assert_not_called()
+ 
+             await controller.run("wifi_confirm_no")
+@@ -760,11 +760,11 @@ async def test_no_scan_with_wifi_off():
+         await controller._wifi_scan()
+     mocks.scan_networks.assert_not_called()
+     assert controller.wifi_status is None
+-    assert controller.display.draw_wifi_list.await_args.args[:4] == ([], 0, "WiFi off", None)
++    assert controller.display.draw_wifi_list.await_args.args[:4] == ([], 0, "Wi-Fi deslig.", None)
+ 
+ 
+ @pytest.mark.asyncio
+-@pytest.mark.parametrize("permitted, status", [(False, "Need reboot"), (True, "Scan failed")])
++@pytest.mark.parametrize("permitted, status", [(False, "Reinicie"), (True, "Busca falhou")])
+ async def test_failed_scan_says_why(permitted, status):
+     controller = FakeController()
+     with patch("src.controller.wifi_settings.scan_networks", return_value=[]) as scan, \
