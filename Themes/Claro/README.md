@@ -14,9 +14,19 @@ tela da Elegoo (`display_type` = `elegoo`).
 
 - O português entra no lugar do italiano e é o idioma inicial. Se a tela abrir em outro idioma, escolha em Ajustes > Idioma.
 - A temperatura do bico fica laranja a partir de 100 °C.
-- As telas de nivelamento e a lista de Wi-Fi continuam escuras, porque o display_connector escreve nelas em branco sobre cinza.
-  O rodapé de "Sobre a máquina" é escuro pelo mesmo motivo.
-- Alguns textos continuam em inglês, porque quem os escreve é o display_connector (por exemplo "Temperature Settings").
+- Ajustes abre uma tela de ventoinhas, e Ajustes avançados abre um menu de calibração (PID, Z-offset, parafusos, malha, input
+  shaper, diagnóstico e testes).
+- Extrusor carrega, descarrega e troca o filamento passo a passo, na temperatura de cada material.
+
+Essas telas novas só funcionam com o display_connector modificado: `display_connector/claro.patch`, feito sobre o commit `beff19f`.
+O patch também troca as cores e os textos que ele escreve na tela. Para aplicar, dentro da pasta do display_connector:
+
+```
+git checkout beff19f
+git apply caminho/para/claro.patch
+```
+
+**Em andamento:** o `.tft` desta pasta ainda é o da primeira versão, sem as telas novas.
 
 ## Gerar o arquivo .tft (Windows)
 
