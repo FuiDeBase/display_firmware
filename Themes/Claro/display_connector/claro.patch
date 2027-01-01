@@ -142,10 +142,10 @@ index a0775f8..2a0a2af 100644
              self.bed_leveling_probed_count = 0
 diff --git a/src/controller/guide.py b/src/controller/guide.py
 new file mode 100644
-index 0000000..4bfc252
+index 0000000..ae029e8
 --- /dev/null
 +++ b/src/controller/guide.py
-@@ -0,0 +1,326 @@
+@@ -0,0 +1,360 @@
 +"""Guided steps on the Claro theme: fans, filament change, calibration and tests."""
 +
 +import asyncio
@@ -157,12 +157,13 @@ index 0000000..4bfc252
 +    PAGE_GUIDE,
 +    PAGE_LEVELING_SCREW_ADJUST,
 +    PAGE_LEVELING_Z_OFFSET_ADJUST,
-+    PAGE_PRINTING_KAMP,
 +)
 +from src.controller.common import logger
 +
 +GUIDE_IDLE_SECONDS = 600  # nobody answered: turn the nozzle off
-+HEAT_TIMEOUT_SECONDS = 600
++HEAT_TIMEOUT_SECONDS = {"extruder": 600, "heater_bed": 2400}
++HEATER_OFF = "SET_HEATER_TEMPERATURE HEATER={} TARGET=0"
++OFF_RETRIES = 300
 +AUX_FANS = ("fan3", "fan4", "fan5")
 +SENSOR_NAMES = {"RockchipHost": "Processador", "STM32MCU": "Placa"}
 +MOVE_WARNING = "{what}\r\rEla está em pé e com\ra mesa livre?"
@@ -198,6 +199,7 @@ index 0000000..4bfc252
 +        self._guide_cancellable = True
 +        self._guide_stoppable = False
 +        self._guide_shapers = {}
++        self._guide_off_tasks = set()
 +
 +    def handle_guide_action(self, action):
 +        if action.startswith("guide_fan_"):
@@ -229,10 +231,19 @@ index 0000000..4bfc252
 +                    self._loop.create_task(self._go_back())
 +
 +    def _start_guide(self, steps):
-+        if self._guide_task and not self._guide_task.done():
-+            steps.close()
-+            return
-+        self._guide_task = self._loop.create_task(steps)
++        old = self._guide_task
++        if old and not old.done():
++            if not self._guide_answer:
++                steps.close()
++                return
++            # Its question was left behind by something else changing the page
++            old.cancel()
++        self._guide_task = self._loop.create_task(self._after(old, steps))
++
++    async def _after(self, old, steps):
++        if old and not old.done():
++            await asyncio.wait([old])
++        await steps
 +
 +    async def _on_guide_page(self):
 +        return await self._get_current_page() in (PAGE_GUIDE, PAGE_FILAMENT_MATERIAL)
@@ -241,11 +252,11 @@ index 0000000..4bfc252
 +        await self._navigate_to_page(PAGE_GUIDE)
 +        await self.display.show_guide(text, left, right)
 +
-+    async def _wait_answer(self):
++    async def _wait_answer(self, timeout=GUIDE_IDLE_SECONDS):
 +        """'ok', 'cancel' or a material; no answer in time counts as cancel."""
 +        self._guide_answer = self._loop.create_future()
 +        try:
-+            return await asyncio.wait_for(self._guide_answer, GUIDE_IDLE_SECONDS)
++            return await asyncio.wait_for(self._guide_answer, timeout)
 +        except asyncio.TimeoutError:
 +            return "cancel"
 +        finally:
@@ -288,10 +299,16 @@ index 0000000..4bfc252
 +            bed = self._material_temp(material, "heater_bed")
 +            if not await self._confirmed(f"Vai aquecer a mesa a\r{bed} °C e se mover."):
 +                return
-+            self.leveling_mode = "full_bed"
-+            await self._navigate_to_page(PAGE_PRINTING_KAMP)
-+            # The AUTO_FULL_BED_LEVEL macro always heats to 60
-+            self.send_gcode(f"BED_MESH_CLEAR\nM190 S{bed}\nCG28\nBED_MESH_CALIBRATE")
++            self.leveling_mode = None
++            try:
++                await self._show_guide("Aquecendo a mesa")
++                await self._heat("heater_bed", bed)
++                await self._long_gcode(
++                    "Medindo a mesa.\rLeva alguns minutos.", "BED_MESH_CLEAR", "CG28", "BED_MESH_CALIBRATE"
++                )
++            finally:
++                self._send_until_done(HEATER_OFF.format("heater_bed"))
++            await self._ask_save("Malha pronta.")
 +            return
 +        text = "Vai aquecer a mesa\re se mover." if what == "screws" else "A impressora vai se mover."
 +        if not await self._confirmed(text):
@@ -314,7 +331,7 @@ index 0000000..4bfc252
 +    async def _ask_save(self, text):
 +        await self._show_guide(f"{text}\r\rSalvar reinicia o Klipper.", left="Descartar", right="Salvar")
 +        # Discarding also restarts: the new values are already in use until then
-+        self.send_gcode("SAVE_CONFIG" if await self._wait_answer() == "ok" else "RESTART")
++        self.send_gcode("SAVE_CONFIG" if await self._wait_answer(timeout=None) == "ok" else "RESTART")
 +
 +    async def _pid(self, heater):
 +        name = "bico" if heater == "extruder" else "mesa"
@@ -396,24 +413,42 @@ index 0000000..4bfc252
 +            return int(self.config[section][heater])
 +        return TEMP_DEFAULTS[material][0 if heater == "extruder" else 1]
 +
-+    async def _heat_nozzle(self, target):
-+        """Heat without TEMPERATURE_WAIT, which would queue Cancel behind it."""
-+        await self._guide_gcode(f"SET_HEATER_TEMPERATURE HEATER=extruder TARGET={target}")
++    async def _heat(self, heater, target):
++        """Heat without a *_WAIT command, which would queue Cancel behind it."""
++        await self._guide_gcode(f"SET_HEATER_TEMPERATURE HEATER={heater} TARGET={target}")
++        name = "o bico" if heater == "extruder" else "a mesa"
 +        waited = 0
 +        while True:
 +            await asyncio.sleep(1)
 +            waited += 1
-+            extruder = self.display.current_data.get("extruder", {})
-+            now = extruder.get("temperature") or 0
++            state = self.display.current_data.get(heater, {})
++            now = state.get("temperature") or 0
 +            if not await self._on_guide_page():
 +                raise GuideError("left the guide page")
-+            if waited > 3 and not extruder.get("target"):
++            if waited > 3 and not state.get("target"):
 +                raise GuideError("heater was turned off")
 +            if now >= target - 3:
 +                return
-+            if waited > HEAT_TIMEOUT_SECONDS:
++            if waited > HEAT_TIMEOUT_SECONDS[heater]:
 +                raise GuideError("heating took too long")
-+            await self.display.show_guide(f"Aquecendo o bico\r\r{now:.0f} de {target} °C", "Cancelar", "")
++            await self.display.show_guide(f"Aquecendo {name}\r\r{now:.0f} de {target} °C", "Cancelar", "")
++
++    def _send_until_done(self, gcode):
++        """Turning a heater off must survive a lost connection to Moonraker."""
++        async def send():
++            for _ in range(OFF_RETRIES):
++                if gcode.startswith("SET_HEATER") and self._guide_blocked():
++                    return  # a print started meanwhile owns the heater
++                try:
++                    await self._guide_gcode(gcode)
++                    return
++                except (GuideError, ConnectionError, asyncio.TimeoutError) as e:
++                    logger.error(f"Retrying {gcode}: {e}")
++                    await asyncio.sleep(2)
++
++        task = self._loop.create_task(send())
++        self._guide_off_tasks.add(task)
++        task.add_done_callback(self._guide_off_tasks.discard)
 +
 +    async def _filament_macro(self, macro, target, text):
 +        """Run LOAD_FILAMENT/UNLOAD_FILAMENT at our temperature, not at the last pause's."""
@@ -442,7 +477,7 @@ index 0000000..4bfc252
 +                await self._guide_gcode(f"SET_FILAMENT_SENSOR SENSOR={self.filament_sensor_name} ENABLE=0")
 +            target = self._material_temp(old)
 +            await self._show_guide("Aquecendo o bico")
-+            await self._heat_nozzle(target)
++            await self._heat("extruder", target)
 +            if mode != "load":
 +                await self._filament_macro("UNLOAD_FILAMENT", target, "Retirando o filamento.\r\rAguarde.")
 +                await self.display.write("beep 500")
@@ -456,7 +491,7 @@ index 0000000..4bfc252
 +                # The old plastic still has to melt to be purged
 +                target = max(target, self._material_temp(new))
 +                await self._show_guide("Aquecendo o bico")
-+                await self._heat_nozzle(target)
++                await self._heat("extruder", target)
 +            await self.display.write("beep 500")
 +            await self._show_guide(
 +                "Empurre o filamento novo\raté sentir ele parar.", right="Já coloquei"
@@ -467,11 +502,10 @@ index 0000000..4bfc252
 +                    "A cor saiu limpa?\r\rO bico está quente.", left="Concluir", right="Purgar mais"
 +                )
 +        finally:
-+            # A print started meanwhile owns the heater
-+            if touched and not self._guide_blocked():
-+                self.send_gcode("SET_HEATER_TEMPERATURE HEATER=extruder TARGET=0")
++            if touched:
++                self._send_until_done(HEATER_OFF.format("extruder"))
 +                if sensor_was_on:
-+                    self.send_gcode(f"SET_FILAMENT_SENSOR SENSOR={self.filament_sensor_name} ENABLE=1")
++                    self._send_until_done(f"SET_FILAMENT_SENSOR SENSOR={self.filament_sensor_name} ENABLE=1")
 diff --git a/src/controller/listener.py b/src/controller/listener.py
 index 51f8825..3f3e455 100644
 --- a/src/controller/listener.py
@@ -492,6 +526,20 @@ index 51f8825..3f3e455 100644
                              "heater_bed": ["temperature", "target"],
                              "extruder": ["temperature", "target"],
                              "heater_generic heater_bed_outer": ["temperature", "target"],
+diff --git a/src/controller/navigation.py b/src/controller/navigation.py
+index 7b61322..fd6b59c 100644
+--- a/src/controller/navigation.py
++++ b/src/controller/navigation.py
+@@ -233,6 +233,9 @@ class NavigationMixin:
+             
+             # Pop current page
+             self.history.pop()
++            if current_page == PAGE_LEVELING_SCREW_ADJUST:
++                # BED_LEVEL_SCREWS_TUNE leaves the bed on
++                self._send_until_done("SET_HEATER_TEMPERATURE HEATER=heater_bed TARGET=0")
+             
+             # Pop any transition pages
+             while len(self.history) > 1 and self.history[-1] in TRANSITION_PAGES:
 diff --git a/src/controller/status.py b/src/controller/status.py
 index c1b1232..14426d5 100644
 --- a/src/controller/status.py
@@ -1157,10 +1205,10 @@ index 013b0df..28f85d4 100644
      # button sends no touch event in the stock firmware, so it goes by position
 diff --git a/tests/guide_test.py b/tests/guide_test.py
 new file mode 100644
-index 0000000..43b4f34
+index 0000000..20b1317
 --- /dev/null
 +++ b/tests/guide_test.py
-@@ -0,0 +1,308 @@
+@@ -0,0 +1,368 @@
 +import asyncio
 +from types import SimpleNamespace
 +
@@ -1185,7 +1233,7 @@ index 0000000..43b4f34
 +        self.fail_on = None
 +        self.heats = True
 +        self.display = SimpleNamespace(
-+            current_data={"extruder": {"temperature": 20, "target": 0}},
++            current_data={},
 +            show_guide=self.show, show_material_question=self.show, write=self.show,
 +        )
 +
@@ -1206,9 +1254,9 @@ index 0000000..43b4f34
 +        self.gcodes.append(gcode)
 +        if gcode == self.fail_on:
 +            return {"error": {"message": "no"}}
-+        if "HEATER=extruder" in gcode:
++        if gcode.startswith("SET_HEATER"):
 +            target = int(gcode.split("TARGET=")[1])
-+            self.display.current_data["extruder"] = {"target": target, "temperature": target if self.heats else 20}
++            self.display.current_data[gcode.split("HEATER=")[1].split()[0]] = {"target": target, "temperature": target if self.heats else 20}
 +        return {"result": "ok"}
 +
 +    def send_gcode(self, gcode):
@@ -1239,6 +1287,8 @@ index 0000000..43b4f34
 +        fake = Fake()
 +        await steps(fake)
 +        await asyncio.wait_for(fake._guide_task, 2)
++        for _ in range(20):
++            await REAL_SLEEP(0)
 +        return fake
 +
 +    return asyncio.run(main())
@@ -1274,6 +1324,8 @@ index 0000000..43b4f34
 +        fake.handle_guide_action("guide_answer_cancel")
 +        await asyncio.wait([fake._guide_task])
 +        assert fake._guide_task.cancelled()
++        for _ in range(5):
++            await REAL_SLEEP(0)
 +        assert OFF in fake.gcodes and "UNLOAD_FILAMENT" not in fake.gcodes
 +        fake._guide_task = asyncio.ensure_future(REAL_SLEEP(0))
 +
@@ -1309,9 +1361,16 @@ index 0000000..43b4f34
 +        if state == "standby":
 +            await fake.answer("abs")
 +        await fake.answer(answer)
++        if moves:
++            await fake.answer("ok")
 +
-+    fake = run(steps, monkeypatch)
-+    assert fake.gcodes == (["BED_MESH_CLEAR\nM190 S110\nCG28\nBED_MESH_CALIBRATE"] if moves else [])
++    bed = "SET_HEATER_TEMPERATURE HEATER=heater_bed TARGET="
++    gcodes = run(steps, monkeypatch).gcodes
++    if not moves:
++        assert gcodes == []
++        return
++    assert gcodes[:4] == [bed + "110", "BED_MESH_CLEAR", "CG28", "BED_MESH_CALIBRATE"]
++    assert sorted(gcodes[4:]) == sorted([bed + "0", "SAVE_CONFIG"])
 +
 +
 +def test_back_button_pages_are_known():
@@ -1469,6 +1528,55 @@ index 0000000..43b4f34
 +    fake = run(steps, monkeypatch)
 +    assert [g for g in fake.gcodes if g.endswith("LOAD_FILAMENT")] == macros
 +    assert OFF in fake.gcodes
++
++
++def test_heater_off_survives_a_lost_connection_and_sensor_always_returns(monkeypatch):
++    async def steps(fake):
++        send = fake._send_moonraker_request
++        failures = [ConnectionError(), ConnectionError()]
++
++        async def flaky(method, params):
++            if params["script"] == OFF and failures:
++                raise failures.pop()
++            return await send(method, params)
++
++        fake._send_moonraker_request = flaky
++        fake.handle_guide_action("guide_unload")
++        await fake.answer("pla")
++        await fake.answer("cancel")
++
++    fake = run(steps, monkeypatch)
++    assert OFF in fake.gcodes
++    assert fake.gcodes.count("SET_FILAMENT_SENSOR SENSOR=fila ENABLE=1") == 1
++
++
++def test_print_started_meanwhile_keeps_heater_but_gets_sensor_back(monkeypatch):
++    async def steps(fake):
++        fake.handle_guide_action("guide_load")
++        await fake.answer("pla")
++        for _ in range(20):
++            await REAL_SLEEP(0)
++        fake.current_state = "printing"
++        fake.history.append("printing")
++        await fake.answer("ok")
++
++    fake = run(steps, monkeypatch)
++    assert OFF not in fake.gcodes
++    assert "SET_FILAMENT_SENSOR SENSOR=fila ENABLE=1" in fake.gcodes
++
++
++def test_abandoned_question_does_not_block_the_next_guide(monkeypatch):
++    async def steps(fake):
++        fake.handle_guide_action("guide_unload")
++        for _ in range(10):
++            await REAL_SLEEP(0)
++        fake.history.append("main")
++        fake.handle_guide_action("guide_tests")
++        for _ in range(10):
++            await REAL_SLEEP(0)
++        await fake.answer("cancel")
++
++    assert run(steps, monkeypatch).gcodes == ["M106 S255", "M106 S0"]
 diff --git a/tests/wifi_test.py b/tests/wifi_test.py
 index 10c923e..154b80b 100644
 --- a/tests/wifi_test.py
