@@ -20,6 +20,8 @@ tela da Elegoo (`display_type` = `elegoo`).
 
 ## Gerar o arquivo .tft (Windows)
 
+O arquivo pronto está em `tft/OpenNeptuneUi.tft`. Siga estes passos só se mudar o projeto.
+
 1. Instale o [USART HMI 1.68.2](http://filedown.tjc1688.com/USARTHMI/oldapp/USARTHMIsetup_1.68.2.zip).
 2. Para deixar o programa em inglês, extraia `dev-resources/USART_HMI_EN_Patch_v1_68_2.zip` por cima de
    `C:\Program Files (x86)\USART HMI`.
@@ -42,10 +44,15 @@ tela da Elegoo (`display_type` = `elegoo`).
 
 - Para voltar à tela da Elegoo, rode o instalador e escolha a opção 2.
 
-## Ainda não testado
+## O que foi testado
 
-O projeto foi montado com o [HMI-patcher](https://github.com/Choccy-vr/HMI-patcher). Foram conferidos as somas de
-verificação, os ids e o tamanho das imagens. Ele **ainda não foi** aberto no editor TJC, compilado nem testado na tela. A prévia é um
+- O projeto foi montado com o [HMI-patcher](https://github.com/Choccy-vr/HMI-patcher), aberto no USART HMI 1.68.2 e compilado com
+  0 erros e 44 avisos.
+- Dez telas foram abertas no simulador: início, temperatura, mover, extrusor, ajustes, impressão, arquivos, nivelamento, idioma e
+  confirmar impressão.
+- O `.tft` foi gravado em uma Neptune 4 Max (painel TJC4827X243_011C) e o display_connector conectou sem erros no log.
+
+Ainda falta conferir o visual e o toque na tela real, uma impressão completa e o `screen-firmware.sh` com este tema. A prévia é um
 desenho feito a partir dos arquivos do projeto, com valores de exemplo.
 
 Fonte: Roboto. Ícones: [Material Design Icons](https://github.com/Templarian/MaterialDesign) e Material Icons, do Google.
