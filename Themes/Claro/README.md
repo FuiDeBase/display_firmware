@@ -14,7 +14,7 @@ tela da Elegoo (`display_type` = `elegoo`).
 
 - O português entra no lugar do italiano e é o idioma inicial. Se a tela abrir em outro idioma, escolha em Ajustes > Idioma.
 - A temperatura do bico fica laranja a partir de 100 °C.
-- Ajustes abre uma tela de ventoinhas, e Ajustes avançados abre um menu de calibração (PID, Z-offset, parafusos, malha, input
+- Ajustes abre uma tela de ventoinhas, com a velocidade de cada uma de 10 em 10%, e Ajustes avançados abre um menu de calibração (PID, Z-offset, parafusos, malha, input
   shaper, diagnóstico e testes).
 - Extrusor carrega, descarrega e troca o filamento passo a passo, na temperatura de cada material.
 
@@ -26,7 +26,7 @@ git checkout beff19f
 git apply caminho/para/claro.patch
 ```
 
-**Em andamento:** o `.tft` desta pasta ainda é o da primeira versão, sem as telas novas.
+O patch traz um `display.service` e uma regra de permissão novos, que precisam ser instalados com sudo para o Wi-Fi funcionar.
 
 ## Gerar o arquivo .tft (Windows)
 
@@ -57,13 +57,14 @@ O arquivo pronto está em `tft/OpenNeptuneUi.tft`. Siga estes passos só se muda
 ## O que foi testado
 
 - O projeto foi montado com o [HMI-patcher](https://github.com/Choccy-vr/HMI-patcher), aberto no USART HMI 1.68.2 e compilado com
-  0 erros e 44 avisos.
-- Dez telas foram abertas no simulador: início, temperatura, mover, extrusor, ajustes, impressão, arquivos, nivelamento, idioma e
-  confirmar impressão.
-- O `.tft` foi gravado em uma Neptune 4 Max (painel TJC4827X243_011C) e o display_connector conectou sem erros no log.
+  0 erros e 45 avisos.
+- As telas novas foram abertas no simulador, e os botões das ventoinhas e do LED enviaram os códigos que o display_connector espera.
+- Os 173 testes do display_connector passam com o patch.
+- A primeira versão do tema foi gravada em uma Neptune 4 Max (painel TJC4827X243_011C) e o display_connector conectou sem erros.
 
-Ainda falta conferir o visual e o toque na tela real, uma impressão completa e o `screen-firmware.sh` com este tema. A prévia é um
-desenho feito a partir dos arquivos do projeto, com valores de exemplo.
+Ainda falta testar na impressora: troca de filamento, PID, malha, input shaper e parafusos, o Wi-Fi, uma impressão completa e o
+`screen-firmware.sh` com este tema. As ventoinhas extras (fan3, fan4 e fan5) podem não ter nada ligado. A prévia é um desenho feito a
+partir dos arquivos do projeto, com valores de exemplo.
 
 Fonte: Roboto. Ícones: [Material Design Icons](https://github.com/Templarian/MaterialDesign) e Material Icons, do Google.
 Licença: [Apache 2.0](https://www.apache.org/licenses/LICENSE-2.0).
